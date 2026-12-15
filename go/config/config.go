@@ -902,6 +902,11 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 	}
 
 	request.ClusterModeEnabled = true
+	// Every call of this client returns to its caller when the reply has arrived, or when the
+	// context of the call ends. The core may then send a request straight from the task of
+	// its caller, without the queue of its cluster driver; today it does so for an MGET of
+	// keys in several slots. It is not an option: it says how this client works.
+	request.CallerAwaitsEachReply = proto.Bool(true)
 	if config.AdvancedClusterClientConfiguration.connectionTimeout != 0 {
 		connectionTimeout, err := utils.DurationToMilliseconds(config.AdvancedClusterClientConfiguration.connectionTimeout)
 		if err != nil {

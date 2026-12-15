@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/valkey-io/valkey-glide/go/v2/internal/protobuf"
 )
@@ -44,10 +45,11 @@ func TestDefaultStandaloneConfig(t *testing.T) {
 func TestDefaultClusterConfig(t *testing.T) {
 	config := NewClusterClientConfiguration()
 	expected := &protobuf.ConnectionRequest{
-		LibName:            "GlideGo",
-		TlsMode:            protobuf.TlsMode_NoTls,
-		ClusterModeEnabled: true,
-		ReadFrom:           protobuf.ReadFrom_Primary,
+		LibName:               "GlideGo",
+		TlsMode:               protobuf.TlsMode_NoTls,
+		ClusterModeEnabled:    true,
+		ReadFrom:              protobuf.ReadFrom_Primary,
+		CallerAwaitsEachReply: proto.Bool(true),
 	}
 
 	result, err := config.ToProtobuf()
@@ -2410,4 +2412,36 @@ func TestClientConfigurationsResolveLibName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClusterConfig_declaresThatEachCallAwaitsItsReply(t *testing.T) {
+	// Every cluster client says so, whatever its options: it is not the user's to choose.
+	configs := map[string]*ClusterClientConfiguration{
+		"default": NewClusterClientConfiguration(),
+		"with options": NewClusterClientConfiguration().
+			WithAddress(&NodeAddress{Host: "localhost", Port: 6379}).
+			WithReadFrom(PreferReplica).
+			WithRequestTimeout(100 * time.Millisecond),
+	}
+	for name, config := range configs {
+		result, err := config.ToProtobuf()
+		require.NoError(t, err, name)
+		require.NotNil(t, result.CallerAwaitsEachReply, name)
+		assert.True(t, result.GetCallerAwaitsEachReply(), name)
+
+		// The field is still there in the bytes the client hands to the core.
+		wire, err := proto.Marshal(result)
+		require.NoError(t, err, name)
+		received := &protobuf.ConnectionRequest{}
+		require.NoError(t, proto.Unmarshal(wire, received), name)
+		assert.True(t, received.GetCallerAwaitsEachReply(), name)
+	}
+}
+
+func TestStandaloneConfig_leavesCallerAwaitsEachReplyUnset(t *testing.T) {
+	// It only changes how a cluster client sends, so the standalone client does not send it.
+	result, err := NewClientConfiguration().ToProtobuf()
+	require.NoError(t, err)
+	assert.Nil(t, result.CallerAwaitsEachReply)
+	assert.False(t, result.GetCallerAwaitsEachReply())
 }

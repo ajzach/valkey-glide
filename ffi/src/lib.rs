@@ -3244,6 +3244,14 @@ fn create_client_internal(
         // The current_thread runtime is only used for block_on in the command path.
         let create_rt = background_runtime.as_ref().unwrap_or(&runtime);
         let mut connection_request = ConnectionRequest::from(request);
+        // The requests of a synchronous client all have the same id, so they cannot run
+        // under marks of their own, by which the core knows that a request was given up.
+        // Without a mark, a write that timed out may still be sent later, and a read sent
+        // from the task of its caller would get ahead of it. So a synchronous client does
+        // not take the promise: the driver sends everything, in the order it got it.
+        if matches!(client_type, ClientType::SyncClient) {
+            connection_request.caller_awaits_each_reply = false;
+        }
         if has_external_blocking_provider
             && connection_request
                 .authentication_info
@@ -10253,6 +10261,75 @@ mod tests_abandon_notice {
         assert!(was_given_up(&outcome(12_002)));
         assert_eq!(node.got("SET"), 0);
         drop(held);
+    }
+
+    #[test]
+    fn a_synchronous_client_does_not_take_the_promise_of_its_binding() {
+        // A synchronous binding passes the id 0 for every request, so its requests cannot
+        // run under marks of their own: the first one that the core gave up by itself, on
+        // a timeout, would leave that id given up for ever. And without marks nothing may
+        // be sent from the task of a caller. So the client is created without the promise.
+        let node = FakeNode::start();
+        let mut request = connection_request::ConnectionRequest::new();
+        request.cluster_mode_enabled = true;
+        request.caller_awaits_each_reply = Some(true);
+        request.request_timeout = 5_000;
+        request.protocol = connection_request::ProtocolVersion::RESP2.into();
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = node.port.into();
+        request.addresses.push(address);
+        let bytes = request.write_to_bytes().unwrap();
+        let client: *const c_void =
+            create_client_internal(&bytes, ClientType::SyncClient, None, None, None, 0, 0)
+                .unwrap_or_else(|error| panic!("no client of the fake node: {}", error.message))
+                .cast();
+
+        // It gives no mark, which only a cluster client whose callers await each reply
+        // does. The same connection request makes an asynchronous client that gives one.
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        let gives_a_mark = |client: *const c_void| {
+            let adapter = unsafe { &*(client as *const ClientAdapter) };
+            adapter
+                .core
+                .client
+                .request_mark(0, RequestKind::Command(&set))
+                .is_some()
+        };
+        assert!(!gives_a_mark(client));
+        let asynchronous = node.client(false);
+        assert!(gives_a_mark(asynchronous));
+        unsafe { close_client(asynchronous) };
+
+        // Giving up the id that all its requests share changes nothing: its writes go out.
+        unsafe { abandon_request(client, 0) };
+        for sent in 1..=2 {
+            let args = [b"key".as_slice(), b"value".as_slice()];
+            let pointers = args.map(|arg| arg.as_ptr() as usize);
+            let lengths = args.map(|arg| arg.len() as c_ulong);
+            let result = unsafe {
+                command(
+                    client,
+                    0,
+                    RequestType::Set,
+                    2,
+                    pointers.as_ptr(),
+                    lengths.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+            assert!(!result.is_null(), "a synchronous client answers at once");
+            assert!(
+                unsafe { (*result).command_error.is_null() },
+                "the SET was refused"
+            );
+            unsafe { free_command_result(result) };
+            assert_eq!(node.got("SET"), sent);
+        }
+        unsafe { close_client(client) };
     }
 
     #[test]

@@ -1385,6 +1385,12 @@ func (client *baseClient) MSet(ctx context.Context, keyValueMap map[string]strin
 //	while others did not. If this behavior impacts your application logic, consider splitting
 //	the request into sub-requests per slot to ensure atomicity.
 //
+//	In cluster mode the order between this command and another command of the same client
+//	that is still in progress is not defined. Such a command is one sent from another
+//	goroutine, or one whose context ended before its reply came, which the client may still
+//	send later. To have an MGet see a write, wait for the reply of the write before calling
+//	MGet.
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.

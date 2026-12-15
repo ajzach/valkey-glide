@@ -125,6 +125,9 @@ pub struct AuthenticationInfoMock {
 pub struct ConnectionRequest {
     pub address_resolver: Option<std::sync::Arc<dyn redis::AddressResolver>>,
     pub authentication_info: Option<AuthenticationInfoMock>,
+    /// Mirrors the field of the same name, which the FFI code turns off for a synchronous
+    /// client. Nothing in the mock reads it.
+    pub caller_awaits_each_reply: bool,
 }
 
 impl From<connection_request::ConnectionRequest> for ConnectionRequest {
@@ -132,6 +135,7 @@ impl From<connection_request::ConnectionRequest> for ConnectionRequest {
         ConnectionRequest {
             address_resolver: None,
             authentication_info: None,
+            caller_awaits_each_reply: false,
         }
     }
 }
