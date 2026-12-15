@@ -151,6 +151,19 @@ public class GlideNativeBridge {
     /** Mark a callback as timed out on the native side. */
     public static native void markTimedOut(long callbackId);
 
+    /**
+     * Tells the native client that the caller of a request stopped waiting for it. When it returns,
+     * what the client had not written of the request will not be sent. Call it before completing the
+     * future of the request.
+     */
+    public static native void abandonRequest(long clientPtr, long callbackId);
+
+    /**
+     * Takes back the notice of {@link #abandonRequest} for a request whose reply had completed its
+     * future first.
+     */
+    public static native void forgetAbandonedRequest(long callbackId);
+
     /** Get cache metrics */
     public static native void getCacheMetrics(long clientPtr, long callbackId, int metricsType);
 

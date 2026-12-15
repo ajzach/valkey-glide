@@ -7,6 +7,7 @@ import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -227,7 +228,7 @@ public final class AsyncRegistry {
 
         // Schedule Java-side timeout if configured (0 = defer to Rust core timeout)
         if (timeoutMillis > 0) {
-            scheduleTimeout(correlationId, originalFuture, timeoutMillis);
+            scheduleTimeout(correlationId, originalFuture, clientHandle, timeoutMillis);
         }
 
         // Set up cleanup on the original future
@@ -252,17 +253,83 @@ public final class AsyncRegistry {
     }
 
     /**
+     * The requests whose timeout task is between its two steps: the native client is being told that
+     * the request was given up, and the future is not completed with the timeout yet.
+     */
+    private static final Set<Long> timingOut = ConcurrentHashMap.newKeySet();
+
+    /** What the native client is told when a request times out here. Replaced in tests. */
+    interface TimeoutNotice {
+        /** The caller of the request is about to be told that it timed out. */
+        void abandon(long clientHandle, long correlationId);
+
+        /** The future was completed first, by the reply or by an error: the notice is taken back. */
+        void forget(long correlationId);
+
+        /** The future of the request was completed with the timeout. */
+        void markTimedOut(long correlationId);
+    }
+
+    static volatile TimeoutNotice timeoutNotice =
+            new TimeoutNotice() {
+                @Override
+                public void abandon(long clientHandle, long correlationId) {
+                    GlideNativeBridge.abandonRequest(clientHandle, correlationId);
+                }
+
+                @Override
+                public void forget(long correlationId) {
+                    GlideNativeBridge.forgetAbandonedRequest(correlationId);
+                }
+
+                @Override
+                public void markTimedOut(long correlationId) {
+                    GlideNativeBridge.markTimedOut(correlationId);
+                }
+            };
+
+    /** The two steps of a timeout: the native client is told, and then the future completes. */
+    private static void tellAndComplete(
+            TimeoutNotice notice, long clientHandle, long id, CompletableFuture<Object> future) {
+        notice.abandon(clientHandle, id);
+        if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
+            notice.markTimedOut(id);
+        } else {
+            notice.forget(id);
+        }
+    }
+
+    /**
      * Schedule a cancellable timeout task. If the request doesn't complete within timeoutMillis, the
      * future is completed exceptionally with TimeoutException and the native layer is notified.
+     *
+     * <p>The native client is told that the request is given up before the future completes. Whoever
+     * waits for the future runs as soon as it completes, and what it sends next, such as a read of
+     * the keys that the request would have written, must not be overtaken by the request: once the
+     * client was told, what it had not written of the request is not sent.
+     *
+     * <p>Once the native client was told, it answers the request with the error of a request that was
+     * given up, and that answer can get here before this completes the future. The caller timed out,
+     * and that is the error it gets then too: {@link #completeCallbackWithErrorCode} sees to it.
+     *
+     * <p>A caller that stops waiting in its own way is not covered: a {@code get} with a timeout that
+     * expires, {@code orTimeout}, {@code completeOnTimeout} and {@code cancel} act on the future that
+     * the caller holds, and nothing here sees them.
      */
     private static void scheduleTimeout(
-            long correlationId, CompletableFuture<Object> future, long timeoutMillis) {
+            long correlationId, CompletableFuture<Object> future, long clientHandle, long timeoutMillis) {
         ScheduledFuture<?> task =
                 timeoutScheduler.schedule(
                         () -> {
                             timeoutTasks.remove(correlationId);
-                            if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
-                                GlideNativeBridge.markTimedOut(correlationId);
+                            if (future.isDone()) {
+                                return;
+                            }
+                            timingOut.add(correlationId);
+                            try {
+                                tellAndComplete(timeoutNotice, clientHandle, correlationId, future);
+                            } finally {
+                                timingOut.remove(correlationId);
                             }
                         },
                         timeoutMillis,
@@ -373,6 +440,13 @@ public final class AsyncRegistry {
             }
         }
 
+        // The timeout task of this request is telling the native client that the request was given
+        // up, and this error is most likely the answer of the client to that. The request timed
+        // out, and its caller is told so, as when the task completes the future itself.
+        if (timingOut.contains(correlationId)) {
+            return future.completeExceptionally(new TimeoutException("Request timed out"));
+        }
+
         RuntimeException ex;
         switch (errorTypeCode) {
             case 2:
@@ -460,7 +534,15 @@ public final class AsyncRegistry {
         clientInflightCounts.remove(clientHandle);
     }
 
-    /** Reset all internal state. Intended for test isolation and client shutdown cleanup. */
+    /**
+     * Reset all internal state. Intended for test isolation and client shutdown cleanup.
+     *
+     * <p>The correlation ID counter is not reset. A request that was in flight when this ran still
+     * hands its result over by its ID, and the native layer keeps what it knows about a request by
+     * that ID. If IDs started again at 1, such a result could complete the future of a later request
+     * that was given the same ID. So an ID names one request for the life of the process, except 0,
+     * which {@link #register} returns for every request that it refuses.
+     */
     public static void reset() {
         // Reset shutdown flag first to allow new registrations
         isShutdown.set(false);
@@ -471,7 +553,6 @@ public final class AsyncRegistry {
         activeFutures.clear();
         registrationTimestamps.clear();
         clientInflightCounts.clear();
-        nextId.set(1);
     }
 
     /**

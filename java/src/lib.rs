@@ -154,6 +154,8 @@ fn get_registry_method_cache_safe(
 /// Complete a callback with an error directly on the calling (JNI) thread.
 /// Logs the error and propagates it to Java. Used in pre-spawn error paths.
 fn complete_callback_with_error_on_caller(env: &mut JNIEnv, callback_id: jlong, error_msg: &str) {
+    // Declared first, so dropped last: after Java was told (see `complete_error_sync`).
+    let _forget_request = jni_client::ForgetFailedInEntryOnDrop(callback_id);
     log::error!("{error_msg}");
     let error_code = 0; // RequestException (Unspecified)
     if let Err(e) = complete_java_callback_with_error_code(env, callback_id, error_code, error_msg)
@@ -1456,10 +1458,19 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_closeClient(
         let handle_table = get_handle_table();
         let handle_id = client_ptr as u64;
 
+        // A request of the client may still be on its way: its task keeps a copy of the
+        // client. Once the client is out of the table Java cannot give that request up, so
+        // all of them are given up now, before that: what was not written of the ones
+        // that may have an effect is not sent. A plain read of keys still is.
+        jni_client::give_up_every_request_of(handle_id);
+
         // DashMap operations are sync and lock-free
         if let Some((_, client)) = handle_table.remove(&handle_id) {
             // Unregister from the scope client registry
             glide_core::scope::unregister_client(handle_id);
+
+            // The requests of the client that Java gave up have nobody to tell any more.
+            jni_client::forget_requests_of_client(handle_id);
 
             // Schedule async cleanup
             let runtime = get_runtime();
@@ -1560,6 +1571,29 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_markTimedOut(
     callback_id: jlong,
 ) {
     jni_client::mark_callback_timed_out(callback_id);
+}
+
+/// Java stopped waiting for a request: what was not written of it will not be sent. Java
+/// calls it before it completes the future of the request.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_internal_GlideNativeBridge_abandonRequest(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    callback_id: jlong,
+) {
+    jni_client::abandon_request(handle as u64, callback_id);
+}
+
+/// Takes back the notice of `abandonRequest` for a request whose reply won against the
+/// timer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_internal_GlideNativeBridge_forgetAbandonedRequest(
+    _env: JNIEnv,
+    _class: JClass,
+    callback_id: jlong,
+) {
+    jni_client::forget_abandoned_request(callback_id);
 }
 
 /// Execute a batch (pipeline/transaction) asynchronously.
@@ -1803,30 +1837,44 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                         // the flag on all exit paths.
                         let batch_blocking_arc = batch_pre_blocking_arc;
 
-                        // Execute
-                        let exec_res = if is_atomic_bool {
-                            client
-                                .send_transaction(
-                                    &pipeline,
-                                    routing,
-                                    timeout_val,
-                                    raise_on_error_bool,
-                                )
-                                .await
-                        } else {
-                            client
-                                .send_pipeline(
-                                    &pipeline,
-                                    routing,
-                                    raise_on_error_bool,
-                                    timeout_val,
-                                    redis::PipelineRetryStrategy {
-                                        retry_server_error: retry_server,
-                                        retry_connection_error: retry_connection,
-                                    },
-                                )
-                                .await
-                        };
+                        // Execute, under the mark of this request if Java can give it up.
+                        let request_mark = client.request_mark(
+                            callback_id as u64,
+                            glide_core::client::RequestKind::Batch(&pipeline),
+                        );
+                        // Forgotten when this task is done with it (see the command task).
+                        let _forget_request = jni_client::ForgetRequestOnDrop::if_marked(
+                            &client,
+                            callback_id,
+                            request_mark.is_some(),
+                        );
+                        let exec_res =
+                            glide_core::client::Client::as_request(request_mark, async {
+                                if is_atomic_bool {
+                                    client
+                                        .send_transaction(
+                                            &pipeline,
+                                            routing,
+                                            timeout_val,
+                                            raise_on_error_bool,
+                                        )
+                                        .await
+                                } else {
+                                    client
+                                        .send_pipeline(
+                                            &pipeline,
+                                            routing,
+                                            raise_on_error_bool,
+                                            timeout_val,
+                                            redis::PipelineRetryStrategy {
+                                                retry_server_error: retry_server,
+                                                retry_connection_error: retry_connection,
+                                            },
+                                        )
+                                        .await
+                                }
+                            })
+                            .await;
 
                         // Refresh the activity timer after the batch completes so the
                         // abandon monitor doesn't reclaim the client immediately after a
@@ -2097,7 +2145,24 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 // re-fetch or re-set here: the flag is already true if this is a blocking
                 // command. The _unmark_guard (UnmarkOnDrop) will clear it on drop.
 
-                let result = client.send_command(&mut cmd, routing).await;
+                // Under the mark of this request if Java can give it up: the client
+                // decides, from its configuration and from the command.
+                let request_mark = client.request_mark(
+                    callback_id as u64,
+                    glide_core::client::RequestKind::Command(&cmd),
+                );
+                // The client forgets the request when this task is done with it, before
+                // Java has its result: also a request that the client gave up by itself.
+                let _forget_request = jni_client::ForgetRequestOnDrop::if_marked(
+                    &client,
+                    callback_id,
+                    request_mark.is_some(),
+                );
+                let result = glide_core::client::Client::as_request(
+                    request_mark,
+                    client.send_command(&mut cmd, routing),
+                )
+                .await;
 
                 // Refresh the activity timer after a blocking command so the abandon
                 // monitor does not reclaim the client immediately after completion.
@@ -2358,15 +2423,23 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                     // ensures the flag is cleared on all exit paths.
                     let script_blocking_arc = script_pre_blocking_arc;
 
-                    let result = client
-                        .invoke_script(
-                            &hash_str,
-                            &keys_data.iter().map(|k| k.as_slice()).collect::<Vec<_>>(),
-                            &args_data.iter().map(|a| a.as_slice()).collect::<Vec<_>>(),
-                            routing_info,
-                        )
-                        .await
-                        .map_err(|e| client_error_unless_timeout(e, "Script execution failed"));
+                    // A script runs under the mark of its request: all of its steps.
+                    let request_mark = client
+                        .request_mark(callback_id as u64, glide_core::client::RequestKind::Script);
+                    // Forgotten when this task is done with it (see the command task).
+                    let forget_request = jni_client::ForgetRequestOnDrop::if_marked(
+                        &client,
+                        callback_id,
+                        request_mark.is_some(),
+                    );
+                    let script_keys = keys_data.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
+                    let script_args = args_data.iter().map(|a| a.as_slice()).collect::<Vec<_>>();
+                    let result = glide_core::client::Client::as_request(
+                        request_mark,
+                        client.invoke_script(&hash_str, &script_keys, &script_args, routing_info),
+                    )
+                    .await
+                    .map_err(|e| client_error_unless_timeout(e, "Script execution failed"));
 
                     // Refresh activity after script completes so the abandon monitor
                     // does not reclaim the client immediately after a long blocking script.
@@ -2375,6 +2448,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         glide_core::pool::refresh_activity_by_client(client_handle_id);
                     }
 
+                    drop(forget_request);
                     let binary_mode = expect_utf8 == 0;
                     // Clear before completing (see the command task).
                     drop(unmark_guard);

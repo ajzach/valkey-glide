@@ -6,7 +6,9 @@
 //! Background client creation produces entries in the JNI_HANDLE_TABLE
 //! so that commands flow through the existing Java command dispatch path.
 
-use crate::jni_client::{get_handle_table, get_runtime};
+use crate::jni_client::{
+    forget_requests_of_client, get_handle_table, get_runtime, give_up_every_request_of,
+};
 use glide_core::pool::{self, ClientPool, PoolConfig, PoolState};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
@@ -21,6 +23,19 @@ static JNI_POOL_CLIENT_MAP: std::sync::OnceLock<dashmap::DashMap<u64, u64>> =
 
 pub(crate) fn get_pool_client_map() -> &'static dashmap::DashMap<u64, u64> {
     JNI_POOL_CLIENT_MAP.get_or_init(dashmap::DashMap::new)
+}
+
+/// Lets go of the handle of a client that is gone for good: one that its pool discarded,
+/// or any client of a pool that is destroyed. A request of the client may still be on its
+/// way, so the client is told that every request of it is given up before it leaves the
+/// handle table, as when Java closes a client ([`give_up_every_request_of`]). The entries
+/// of the requests of it that Java gave up go once it is out of the table.
+pub(crate) fn let_go_of_client_handle(client_id: u64) {
+    give_up_every_request_of(client_id);
+    get_handle_table().remove(&client_id);
+    glide_core::scope::unregister_client(client_id);
+    get_pool_client_map().remove(&client_id);
+    forget_requests_of_client(client_id);
 }
 
 /// Create a new pool. Returns pool_id > 0 on success, -1 on invalid config.
@@ -135,9 +150,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
     // Reclaim the Java-side handles of clients core has discarded
     let discarded = pool.drain_discarded_ids();
     for cid in discarded {
-        get_handle_table().remove(&cid);
-        glide_core::scope::unregister_client(cid);
-        get_pool_client_map().remove(&cid);
+        let_go_of_client_handle(cid);
     }
 
     let result = pool.try_acquire_lease();
@@ -232,7 +245,6 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolDestr
         Some(arc) => arc,
         None => return -1,
     };
-    let handle_table = get_handle_table();
     let mut pool = pool_arc.lock();
     // Every client of this pool: idle, borrowed, discarded, and any ever-borrowed
     // client whose release is mid-reset (in no pool collection, but still in
@@ -248,9 +260,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolDestr
             .map(|e| *e.key()),
     );
     for cid in client_ids {
-        handle_table.remove(&cid);
-        glide_core::scope::unregister_client(cid);
-        get_pool_client_map().remove(&cid);
+        let_go_of_client_handle(cid);
         glide_core::pool::unregister_blocking_flag(cid);
     }
     ClientPool::destroy(pool);

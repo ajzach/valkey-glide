@@ -12,16 +12,148 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class AsyncRegistryTest {
 
+    private final AsyncRegistry.TimeoutNotice nativeTimeoutNotice = AsyncRegistry.timeoutNotice;
+
     @BeforeEach
     void setUp() {
         AsyncRegistry.reset();
+    }
+
+    @AfterEach
+    void restoreTimeoutNotice() {
+        AsyncRegistry.timeoutNotice = nativeTimeoutNotice;
+    }
+
+    /**
+     * Records what the native client is told when a request times out, in place of the native calls.
+     */
+    private static final class RecordingNotice implements AsyncRegistry.TimeoutNotice {
+        final List<String> events = new CopyOnWriteArrayList<>();
+        volatile Runnable whileAbandoning = () -> {};
+
+        @Override
+        public void abandon(long clientHandle, long correlationId) {
+            whileAbandoning.run();
+            events.add("abandon " + clientHandle + " " + correlationId);
+        }
+
+        @Override
+        public void forget(long correlationId) {
+            events.add("forget " + correlationId);
+        }
+
+        @Override
+        public void markTimedOut(long correlationId) {
+            events.add("markTimedOut " + correlationId);
+        }
+    }
+
+    // ==================== Timeout Notice Tests ====================
+
+    @Test
+    void timeout_tellsTheNativeClientBeforeItCompletesTheFuture() throws Exception {
+        // Whoever waits for the future runs as soon as it completes. The native client has to know
+        // by then that the request was given up, or what the caller sends next could be overtaken.
+        RecordingNotice notice = new RecordingNotice();
+        AsyncRegistry.timeoutNotice = notice;
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        List<Boolean> doneWhenTold = new CopyOnWriteArrayList<>();
+        notice.whileAbandoning = () -> doneWhenTold.add(future.isDone());
+
+        long id = AsyncRegistry.register(future, 0, 42L, 30);
+
+        ExecutionException error =
+                assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+        assertInstanceOf(TimeoutException.class, error.getCause());
+        assertEquals(
+                Collections.singletonList(false),
+                doneWhenTold,
+                "the future was not completed when the client was told");
+        awaitEvents(notice, 2);
+        assertEquals(Arrays.asList("abandon 42 " + id, "markTimedOut " + id), notice.events);
+    }
+
+    @Test
+    void timeout_takesTheNoticeBackWhenTheReplyCompletedTheFutureFirst() throws Exception {
+        // The reply arrives while the native client is being told: nothing was given up, and the
+        // native side would keep the notice for ever if it were not taken back.
+        RecordingNotice notice = new RecordingNotice();
+        AsyncRegistry.timeoutNotice = notice;
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        long[] id = new long[1];
+        notice.whileAbandoning = () -> AsyncRegistry.completeCallback(id[0], "reply");
+
+        id[0] = AsyncRegistry.register(future, 0, 42L, 30);
+
+        assertEquals("reply", future.get(10, TimeUnit.SECONDS));
+        awaitEvents(notice, 2);
+        assertEquals(Arrays.asList("abandon 42 " + id[0], "forget " + id[0]), notice.events);
+    }
+
+    @Test
+    void timeout_isWhatTheCallerGetsWhenTheNoticeFailsTheRequestFirst() throws Exception {
+        // Once the native client is told, it answers the request with the error of a request that
+        // was not sent, and that answer can arrive before the timer completes the future. The
+        // caller timed out: that is the error it gets, not the one of the answer.
+        RecordingNotice notice = new RecordingNotice();
+        AsyncRegistry.timeoutNotice = notice;
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        long[] id = new long[1];
+        notice.whileAbandoning =
+                () -> AsyncRegistry.completeCallbackWithErrorCode(id[0], 0, "not sent");
+
+        id[0] = AsyncRegistry.register(future, 0, 42L, 30);
+
+        ExecutionException error =
+                assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+        assertInstanceOf(TimeoutException.class, error.getCause());
+        assertEquals("Request timed out", error.getCause().getMessage());
+        awaitEvents(notice, 2);
+        assertEquals(Arrays.asList("abandon 42 " + id[0], "forget " + id[0]), notice.events);
+
+        // An error that arrives when no timer is at work is the error the caller gets.
+        CompletableFuture<Object> other = new CompletableFuture<>();
+        long otherId = AsyncRegistry.register(other, 0, 42L, 60_000);
+        AsyncRegistry.completeCallbackWithErrorCode(otherId, 0, "not sent");
+        ExecutionException otherError =
+                assertThrows(ExecutionException.class, () -> other.get(10, TimeUnit.SECONDS));
+        assertInstanceOf(RequestException.class, otherError.getCause());
+    }
+
+    @Test
+    void timeout_tellsTheNativeClientNothingWhenTheReplyCameInTime() throws Exception {
+        RecordingNotice notice = new RecordingNotice();
+        AsyncRegistry.timeoutNotice = notice;
+        CompletableFuture<Object> future = new CompletableFuture<>();
+
+        long id = AsyncRegistry.register(future, 0, 42L, 60_000);
+        assertTrue(AsyncRegistry.completeCallback(id, "reply"));
+
+        assertEquals("reply", future.get(10, TimeUnit.SECONDS));
+        assertEquals(0, AsyncRegistry.getPendingTimeoutCount(), "the timeout was cancelled");
+        assertEquals(Collections.emptyList(), notice.events);
+    }
+
+    /** Waits until {@code notice} has {@code count} events: the last one comes after the future. */
+    private static void awaitEvents(RecordingNotice notice, int count) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (notice.events.size() < count && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
     }
 
     @Test
@@ -158,6 +290,24 @@ public class AsyncRegistryTest {
 
         assertTrue(id > 0);
         assertEquals(1, AsyncRegistry.getActiveFutureCount());
+    }
+
+    @Test
+    void reset_doesNotGiveAnIdAgain() {
+        // A request that is in flight when the registry is reset still hands its result over by
+        // its ID. A request that is made later must not be given that ID.
+        CompletableFuture<Object> inFlight = new CompletableFuture<>();
+        long idInFlight = AsyncRegistry.register(inFlight, 0, 1L, 0);
+
+        AsyncRegistry.reset();
+
+        CompletableFuture<Object> later = new CompletableFuture<>();
+        long idLater = AsyncRegistry.register(later, 0, 1L, 0);
+        assertTrue(idLater > idInFlight, idLater + " was given after " + idInFlight);
+
+        // The result of the first request finds no future, and the later request is left alone.
+        assertFalse(AsyncRegistry.completeCallback(idInFlight, "late result"));
+        assertFalse(later.isDone());
     }
 
     @Test

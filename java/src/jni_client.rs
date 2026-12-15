@@ -124,6 +124,234 @@ fn take_timed_out_callback(callback_id: jlong) -> bool {
     registry.remove(&callback_id).is_some()
 }
 
+// =========================
+// Requests that Java gave up
+// =========================
+
+/// The requests that Java stopped waiting for on its own timer, by callback id, with the
+/// handle of their client. Java says so before it completes the future of the request
+/// ([`abandon_request`]). An entry stays until the result of the request has been handed to
+/// Java, or until Java takes it back because the reply had won ([`forget_abandoned_request`]).
+///
+/// The key is the callback id alone, and whoever forgets a request names it by that id
+/// alone. That is right only because a callback id names one request for the life of the
+/// process: Java never gives an id again, not after its registry is reset either
+/// (`AsyncRegistry.reset()`; its test `reset_doesNotGiveAnIdAgain` fails if it does). Were
+/// an id given again while the request that had it before is still in flight, that request
+/// would take out the notice of the new one when it ends, here and in the client, and a
+/// write that its caller gave up could be sent. The one id that many requests share is 0,
+/// which Java gives to a request that it refuses: such a request has no timer, so no
+/// notice is ever given for it.
+static ABANDONED_REQUESTS: std::sync::OnceLock<DashMap<jlong, u64>> = std::sync::OnceLock::new();
+
+/// At least how many entries [`ABANDONED_REQUESTS`] has, to tell without a lock that it has
+/// none, which is the common case. It is raised before an entry goes in and lowered after
+/// one comes out, so it is never zero while there is an entry.
+static ABANDONED_REQUESTS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn get_abandoned_requests() -> &'static DashMap<jlong, u64> {
+    ABANDONED_REQUESTS.get_or_init(DashMap::new)
+}
+
+fn client_of_handle(handle_id: u64) -> Option<GlideClient> {
+    get_handle_table()
+        .get(&handle_id)
+        .map(|entry| entry.value().clone())
+}
+
+/// Java stopped waiting for the request `callback_id` of the client `handle_id`. When this
+/// returns, what the client had not written of the request will not be sent, if the request
+/// runs under a mark, as every request that may have an effect does: it cannot take effect
+/// after what its caller does next. A request under no mark, as a plain read of keys, is
+/// sent all the same.
+///
+/// A client is in the handle table from before Java has its handle until Java closes it
+/// or its pool lets it go. A client that is out of the table is not told here: it was told
+/// when it left that every request of it is given up ([`give_up_every_request_of`]). It
+/// keeps nothing of this request that would have to be forgotten, so no entry is kept for
+/// it here either. The entry is what lets a request be forgotten, here and in its client,
+/// by its callback id alone ([`forget_abandoned_request`]).
+pub fn abandon_request(handle_id: u64, callback_id: jlong) {
+    abandon_request_in_two_steps(handle_id, callback_id, || {});
+}
+
+/// [`abandon_request`], with something to run between its two steps: nothing in the client,
+/// and in the tests what another thread can do at that point.
+///
+/// The client is told first, and the entry goes in after it. Whoever calls this is the
+/// timer of Java, which next completes the future of the request, and forgets the request
+/// itself if the future was already completed. Another thread forgets the request once it
+/// has handed its result to Java, and that can fall anywhere:
+/// - Before the client is told: it finds nothing to forget. Java had the result by then, so
+///   the timer loses the future and forgets the request, after both steps.
+/// - Between the two steps: it finds no entry, and leaves the client as it is. The timer
+///   loses the future, as above, and forgets the request here and in the client.
+/// - After the two steps: it finds the entry and forgets the request here and in the
+///   client. The timer, if it lost the future, finds nothing left.
+/// - If the timer wins the future, the other thread came to hand its result later than
+///   that, so it forgets after the two steps, as above.
+///
+/// With the entry first, a thread that forgot between the two steps took the entry out
+/// before the client was told, and nothing found the request after that. The client kept
+/// it until it was closed, and a client that keeps a request takes a lock at the end of
+/// every request that runs under a mark.
+///
+/// The client can also be out of the handle table, or leave it meanwhile. Whoever takes
+/// it out tells it first that every request of it is given up, and takes its entries out
+/// once it is out ([`forget_requests_of_client`]). So this looks for the client again once
+/// the entry is in:
+/// - The client is in the table: its entries are taken out after it leaves, this one with
+///   them.
+/// - It is not: it left before this looked again, and its entries may have been taken out
+///   before this one went in. This takes the entry out itself. Nothing else would if the
+///   callback of the request never came, and an entry that stays makes every request that
+///   ends look in the map, for the whole process. The client is not made to forget the
+///   request: only a request that is over may be forgotten, and this one may not be. The
+///   client was told when it left that every request of it is given up.
+fn abandon_request_in_two_steps(handle_id: u64, callback_id: jlong, between: impl FnOnce()) {
+    use std::sync::atomic::Ordering;
+    if let Some(client) = client_of_handle(handle_id) {
+        client.abandon_request(callback_id as u64);
+    }
+    between();
+    ABANDONED_REQUESTS_COUNT.fetch_add(1, Ordering::AcqRel);
+    if get_abandoned_requests()
+        .insert(callback_id, handle_id)
+        .is_some()
+    {
+        ABANDONED_REQUESTS_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    if client_of_handle(handle_id).is_none()
+        && get_abandoned_requests().remove(&callback_id).is_some()
+    {
+        ABANDONED_REQUESTS_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The request `callback_id` is over for Java: its result was handed over, or its reply won
+/// against the timer. Takes its entry out, here and in its client. It costs one load while
+/// no request is given up.
+pub fn forget_abandoned_request(callback_id: jlong) {
+    use std::sync::atomic::Ordering;
+    if ABANDONED_REQUESTS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some((_, handle_id)) = get_abandoned_requests().remove(&callback_id) {
+        ABANDONED_REQUESTS_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if let Some(client) = client_of_handle(handle_id) {
+            client.forget_request(callback_id as u64);
+        }
+    }
+}
+
+/// The client `handle_id` is about to leave the handle table: Java closed it, or its pool
+/// let it go. Call it before the client is taken out.
+///
+/// The task of a request that started before keeps its copy of the client and goes on, but
+/// Java cannot give that request up any more: its notice looks for the client in the table
+/// ([`abandon_request`]). The caller of the request still stops waiting when its timer
+/// runs out, and the request could be written after that. So the client is told now that
+/// every request of it is given up: what it had not written of the requests that run under
+/// a mark is not sent, whether their timers run out later or not. Those are the requests
+/// that may have an effect. A request under no mark, as a plain read of keys, is still
+/// sent: it has no effect that could come after what its caller does next.
+///
+/// It is told before it leaves the table, for a timer of Java that runs out meanwhile:
+/// - Its notice finds the client in the table: the client is told of that request, as
+///   any other time, and it does not matter whether this ran before or runs after.
+/// - Its notice does not find the client: the client left the table, so this had returned
+///   before. The request was given up with all the others by then, and the timer completes
+///   the future only after its notice.
+///
+/// Told after the client left, a notice between the two would find no client, with the
+/// client not told yet.
+pub(crate) fn give_up_every_request_of(handle_id: u64) {
+    if let Some(client) = client_of_handle(handle_id) {
+        client.abandon_every_request();
+    }
+}
+
+/// The client `handle_id` left the handle table: the entries of its requests go with it.
+/// Call it once the client is out of the table: a notice that found the client there just
+/// before counts on that order (`abandon_request_in_two_steps`).
+///
+/// A request whose callback never comes would keep its entry for ever: one whose result
+/// could not be handed to Java, or one whose task panicked in a build that unwinds (the
+/// library that is published aborts on a panic). And while one entry is left the count is
+/// not zero: every request that ends, of any client of the process and a read of keys
+/// too, looks in the map where it would read a counter ([`forget_abandoned_request`]).
+pub fn forget_requests_of_client(handle_id: u64) {
+    use std::sync::atomic::Ordering;
+    if ABANDONED_REQUESTS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut gone = 0;
+    get_abandoned_requests().retain(|_, handle| {
+        let stays = *handle != handle_id;
+        if !stays {
+            gone += 1;
+        }
+        stays
+    });
+    ABANDONED_REQUESTS_COUNT.fetch_sub(gone, Ordering::AcqRel);
+}
+
+/// Tells the client that a request is over when the task that made it is done with it,
+/// so that the client forgets the request if it was given up.
+///
+/// Java takes back by itself what it gave up ([`forget_abandoned_request`]). But the
+/// client also gives a request up on its own, when the request times out inside it, and
+/// Java knows nothing of that one: without this its id would stay in the client for ever.
+/// Only a request that runs under a mark can be given up, so only such a request pays for
+/// the copy of the client that this keeps. It also runs if the task panics.
+pub(crate) struct ForgetRequestOnDrop {
+    client: GlideClient,
+    callback_id: jlong,
+}
+
+impl ForgetRequestOnDrop {
+    /// For the request `callback_id` of `client`, if it runs under a mark.
+    pub(crate) fn if_marked(
+        client: &GlideClient,
+        callback_id: jlong,
+        marked: bool,
+    ) -> Option<Self> {
+        marked.then(|| Self {
+            client: client.clone(),
+            callback_id,
+        })
+    }
+}
+
+impl Drop for ForgetRequestOnDrop {
+    fn drop(&mut self) {
+        self.client.forget_request(self.callback_id as u64);
+    }
+}
+
+/// Forgets the request `callback_id` when an entry that failed it on the thread of its
+/// caller is done handing the failure to Java.
+///
+/// Such a request has no task, and its failure does not go through the callback workers:
+/// neither of the two that forget a request sees it. Had the timer of Java run out while
+/// the entry was at work, the notice would stay here and in the client until the client is
+/// closed. It forgets on drop, after Java was told, for the reason the callback workers
+/// forget after it: a notice that Java gives later finds its future completed, and Java
+/// takes it back.
+pub(crate) struct ForgetFailedInEntryOnDrop(pub(crate) jlong);
+
+impl Drop for ForgetFailedInEntryOnDrop {
+    fn drop(&mut self) {
+        forget_abandoned_request(self.0);
+    }
+}
+
+#[cfg(test)]
+fn is_given_up(callback_id: jlong) -> bool {
+    get_abandoned_requests().contains_key(&callback_id)
+}
+
 /// Initialize or return the shared Tokio runtime.
 pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -401,6 +629,9 @@ pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
 
                         // Process callback with pre-attached env
                         process_callback_job_with_env(&mut env, callback_id, result, binary_mode);
+                        // Only now, with the result handed to Java: a notice that Java gives
+                        // later than this finds its future completed, and Java takes it back.
+                        forget_abandoned_request(callback_id);
                     }
                 })
                 .expect("Failed to spawn callback worker thread");
@@ -1022,6 +1253,9 @@ pub fn complete_error_sync(
     message: &str,
     error_code: i32,
 ) {
+    // Declared first, so dropped last: after Java was told, on every way out of here.
+    let _forget_request = ForgetFailedInEntryOnDrop(callback_id);
+
     let Ok(method_cache) = get_method_cache(env) else {
         log::error!(
             "complete_error_sync: method cache not initialized for callback_id={}",
@@ -1151,5 +1385,312 @@ mod tests {
             i32::from_be_bytes(bytes[null_offset + 1..null_offset + 5].try_into().unwrap()),
             -1
         );
+    }
+}
+
+// In a debug build only, which is the one that counts the requests that reach the client in
+// no scope.
+#[cfg(all(test, debug_assertions))]
+mod abandon_notice_tests {
+    //! What the native side keeps of a request that Java gave up, with a real client of a
+    //! node that only this test listens on.
+
+    use super::*;
+    use glide_core::client::{NodeAddress, RequestKind};
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    /// A node that owns every slot. It answers the handshake of a client and `CLUSTER
+    /// SLOTS`, and `OK` to the rest, and keeps what it got.
+    struct FakeNode {
+        port: u16,
+        got: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeNode {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let received = got.clone();
+            thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let received = received.clone();
+                    let slots = slots.clone();
+                    thread::spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                received.lock().push(words.join(" "));
+                                let reply = match words[0].to_ascii_uppercase().as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "CLUSTER" => slots.clone(),
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, got }
+        }
+
+        /// How many times the node got a command that starts with `command`.
+        fn got(&self, command: &str) -> usize {
+            self.got
+                .lock()
+                .iter()
+                .filter(|got| got.starts_with(command))
+                .count()
+        }
+
+        /// A cluster client of the node. Its callers await each reply if
+        /// `callers_await_each_reply`, as the Java client creates it with
+        /// `callerAwaitsEachReply`.
+        async fn client(&self, callers_await_each_reply: bool) -> GlideClient {
+            let request = ConnectionRequest {
+                addresses: vec![NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: self.port,
+                    unix_socket_path: None,
+                }],
+                cluster_mode_enabled: true,
+                protocol: Some(redis::ProtocolVersion::RESP2),
+                request_timeout: Some(5_000),
+                caller_awaits_each_reply: callers_await_each_reply,
+                ..Default::default()
+            };
+            GlideClient::new(request, None)
+                .await
+                .unwrap_or_else(|error| panic!("no client of the fake node: {error}"))
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    fn set() -> redis::Cmd {
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        set
+    }
+
+    /// What the task of a request does with a `SET`, as the task of a command does: it asks
+    /// for the mark of the request and sends under it.
+    async fn send_set(client: &GlideClient, callback_id: jlong) -> redis::RedisResult<ServerValue> {
+        let mut cmd = set();
+        let mut client = client.clone();
+        let request_mark = client.request_mark(callback_id as u64, RequestKind::Command(&cmd));
+        GlideClient::as_request(request_mark, client.send_command(&mut cmd, None)).await
+    }
+
+    /// What the task of a request does with a `GET`: the client gives it no mark.
+    async fn send_get(client: &GlideClient, callback_id: jlong) -> redis::RedisResult<ServerValue> {
+        let mut cmd = redis::cmd("GET");
+        cmd.arg("key");
+        let mut client = client.clone();
+        let request_mark = client.request_mark(callback_id as u64, RequestKind::Command(&cmd));
+        GlideClient::as_request(request_mark, client.send_command(&mut cmd, None)).await
+    }
+
+    fn was_given_up(result: &redis::RedisResult<ServerValue>) -> bool {
+        matches!(result, Err(error) if error.to_string().contains(redis::ABANDONED_REQUEST_ERROR))
+    }
+
+    // One test for everything that touches the count of the requests given up, which is
+    // shared by the whole process: nothing else may change it meanwhile.
+    #[tokio::test]
+    async fn a_request_that_java_gave_up_is_not_sent_and_is_forgotten_when_java_has_its_result() {
+        let node = FakeNode::start();
+        let client = node.client(true).await;
+        let entries = || ABANDONED_REQUESTS_COUNT.load(Ordering::Acquire);
+        assert_eq!(entries(), 0);
+
+        // A client that is in the handle table: it is told at once.
+        let handle = generate_safe_handle();
+        get_handle_table().insert(handle, client.clone());
+        abandon_request(handle, 910_001);
+        abandon_request(handle, 910_001); // told twice, kept once
+        assert!(is_given_up(910_001));
+        assert_eq!(entries(), 1);
+        // The mark of the request stops it: nothing is sent.
+        assert!(was_given_up(&send_set(&client, 910_001).await));
+        assert_eq!(node.got("SET"), 0);
+
+        // Its result is handed to Java: the request is forgotten here and in the client, so
+        // a request that is made with that id later is sent.
+        forget_abandoned_request(910_001);
+        forget_abandoned_request(910_001); // nothing left to forget
+        assert!(!is_given_up(910_001));
+        assert_eq!(entries(), 0);
+        assert!(send_set(&client, 910_001).await.is_ok());
+        assert_eq!(node.got("SET"), 1);
+
+        // A read of keys runs under no mark: it is sent even if Java gave it up. The
+        // entry here goes when Java has the result, as any other.
+        abandon_request(handle, 910_002);
+        assert!(send_get(&client, 910_002).await.is_ok());
+        assert_eq!(node.got("GET"), 1);
+        forget_abandoned_request(910_002);
+        assert_eq!(entries(), 0);
+
+        // A client whose callers make no promise stays as it was: its request is sent
+        // even if Java gave it up. The entry here still goes when Java has the
+        // result.
+        let plain_client = node.client(false).await;
+        let plain_handle = generate_safe_handle();
+        get_handle_table().insert(plain_handle, plain_client.clone());
+        abandon_request(plain_handle, 910_004);
+        assert_eq!(entries(), 1);
+        assert!(send_set(&plain_client, 910_004).await.is_ok());
+        assert_eq!(node.got("SET"), 2);
+        forget_abandoned_request(910_004);
+        assert_eq!(entries(), 0);
+
+        // A client that is out of the handle table: there is nobody to tell and nothing
+        // that would have to be forgotten, so the notice takes its entry out again. Nothing
+        // else would if the callback of the request never came.
+        let closed_handle = generate_safe_handle();
+        abandon_request(closed_handle, 910_005);
+        assert!(!is_given_up(910_005));
+        assert_eq!(entries(), 0);
+
+        // The entries of a client go when it leaves the table, also if the callbacks of
+        // their requests never come. The entries of other clients stay.
+        get_handle_table().insert(closed_handle, plain_client.clone());
+        abandon_request(closed_handle, 910_006);
+        abandon_request(plain_handle, 910_007);
+        assert_eq!(entries(), 2);
+        get_handle_table().remove(&closed_handle);
+        forget_requests_of_client(closed_handle);
+        assert!(!is_given_up(910_006));
+        assert!(is_given_up(910_007));
+        forget_abandoned_request(910_007);
+        assert_eq!(entries(), 0);
+
+        // The client gives a request up by itself when the request times out inside it.
+        // Java knows nothing of that one, so there is no entry here: the task of the
+        // request forgets it when it is done, and a request made with that id later is
+        // sent. A request with no mark keeps nothing for that.
+        client.abandon_request(910_008);
+        assert_eq!(entries(), 0);
+        assert!(was_given_up(&send_set(&client, 910_008).await));
+        assert!(ForgetRequestOnDrop::if_marked(&client, 910_008, false).is_none());
+        drop(ForgetRequestOnDrop::if_marked(&client, 910_008, true));
+        assert!(send_set(&client, 910_008).await.is_ok());
+        assert_eq!(node.got("SET"), 3);
+
+        // A request that nobody gave up is sent, and the count of requests that reached the
+        // client in no scope is still zero.
+        assert!(send_set(&client, 910_003).await.is_ok());
+        assert_eq!(node.got("SET"), 4);
+        assert_eq!(client.requests_in_no_scope().await, 0);
+
+        // An entry that fails a request on the thread of its caller forgets it once Java
+        // was told: such a request has no task and no callback that would. That the
+        // entries do so is seen from Java, in `AbandonNoticeNativeTest`.
+        abandon_request(handle, 910_009);
+        assert_eq!(entries(), 1);
+        drop(ForgetFailedInEntryOnDrop(910_009));
+        assert!(!is_given_up(910_009));
+        assert_eq!(entries(), 0);
+        assert!(send_set(&client, 910_009).await.is_ok());
+        assert_eq!(node.got("SET"), 5);
+
+        // Another thread can forget a request between the two steps of its notice: a
+        // callback worker, or an entry that failed, once Java has the result. The timer of
+        // Java then finds the future completed and forgets the request itself. Nothing of
+        // the request is left, here or in the client: a request with that id is sent.
+        abandon_request_in_two_steps(handle, 910_010, || forget_abandoned_request(910_010));
+        forget_abandoned_request(910_010); // the timer, which lost the future
+        assert!(!is_given_up(910_010));
+        assert_eq!(entries(), 0);
+        assert!(send_set(&client, 910_010).await.is_ok());
+        assert_eq!(node.got("SET"), 6);
+
+        // A client that leaves the handle table is told that every request of it is given
+        // up. The task of a request that is on its way keeps its copy of the client, and
+        // the notice of Java for it finds nobody in the table: its write is not sent all
+        // the same, and neither is one that comes later. The client that stays is as it
+        // was. That the client is told when Java closes it is seen from Java.
+        let leaving = node.client(true).await;
+        let leaving_handle = generate_safe_handle();
+        get_handle_table().insert(leaving_handle, leaving.clone());
+        give_up_every_request_of(leaving_handle);
+        get_handle_table().remove(&leaving_handle);
+        abandon_request(leaving_handle, 910_011); // the timer of Java: nobody to tell
+        assert!(!is_given_up(910_011));
+        assert_eq!(entries(), 0);
+        assert!(was_given_up(&send_set(&leaving, 910_011).await));
+        assert!(was_given_up(&send_set(&leaving, 910_012).await));
+        assert_eq!(node.got("SET"), 6);
+        assert!(send_set(&client, 910_013).await.is_ok());
+        assert_eq!(node.got("SET"), 7);
+
+        // A pool lets go of the handle of a client the same way, when it discards the
+        // client and when the pool is destroyed: the client is told, then it is out of the
+        // table, and then its entries go.
+        let pooled = node.client(true).await;
+        let pooled_handle = generate_safe_handle();
+        get_handle_table().insert(pooled_handle, pooled.clone());
+        abandon_request(pooled_handle, 910_016);
+        assert_eq!(entries(), 1);
+        crate::jni_pool::let_go_of_client_handle(pooled_handle);
+        assert!(!get_handle_table().contains_key(&pooled_handle));
+        assert_eq!(entries(), 0);
+        assert!(was_given_up(&send_set(&pooled, 910_014).await));
+        assert_eq!(node.got("SET"), 7);
+
+        // A client can leave the table between the two steps of a notice for it: the
+        // notice found it and told it, and its entry goes in when the entries of the
+        // client were already taken out. The notice takes it out the same way.
+        let crossed = node.client(true).await;
+        let crossed_handle = generate_safe_handle();
+        get_handle_table().insert(crossed_handle, crossed.clone());
+        abandon_request_in_two_steps(crossed_handle, 910_015, || {
+            crate::jni_pool::let_go_of_client_handle(crossed_handle)
+        });
+        assert!(!is_given_up(910_015));
+        assert_eq!(entries(), 0);
+        assert!(was_given_up(&send_set(&crossed, 910_015).await));
+        assert_eq!(node.got("SET"), 7);
+
+        get_handle_table().remove(&handle);
+        get_handle_table().remove(&plain_handle);
     }
 }
