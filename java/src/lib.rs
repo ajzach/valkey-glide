@@ -1563,7 +1563,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getGlideCoreDefault
     glide_core::client::DEFAULT_MAX_INFLIGHT_REQUESTS as jint
 }
 
-/// Mark a callback as timed out on the native side.
+/// Mark a callback as timed out on the native side. Java calls it before it completes the
+/// future of the request with the timeout.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_glide_internal_GlideNativeBridge_markTimedOut(
     _env: JNIEnv,
@@ -1585,15 +1586,15 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_abandonRequest(
     jni_client::abandon_request(handle as u64, callback_id);
 }
 
-/// Takes back the notice of `abandonRequest` for a request whose reply won against the
-/// timer.
+/// Takes back the notice of `abandonRequest` and the mark of `markTimedOut` for a request
+/// whose reply won against the timer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_glide_internal_GlideNativeBridge_forgetAbandonedRequest(
     _env: JNIEnv,
     _class: JClass,
     callback_id: jlong,
 ) {
-    jni_client::forget_abandoned_request(callback_id);
+    jni_client::take_back_timeout(callback_id);
 }
 
 /// Execute a batch (pipeline/transaction) asynchronously.

@@ -16,7 +16,9 @@ import glide.api.models.exceptions.TimeoutException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +45,8 @@ public class AsyncRegistryTest {
      */
     private static final class RecordingNotice implements AsyncRegistry.TimeoutNotice {
         final List<String> events = new CopyOnWriteArrayList<>();
+        // The marks of the requests that timed out, kept as the native side keeps them.
+        final Set<Long> marks = ConcurrentHashMap.newKeySet();
         volatile Runnable whileAbandoning = () -> {};
 
         @Override
@@ -53,12 +57,29 @@ public class AsyncRegistryTest {
 
         @Override
         public void forget(long correlationId) {
+            marks.remove(correlationId);
             events.add("forget " + correlationId);
         }
 
         @Override
         public void markTimedOut(long correlationId) {
+            marks.add(correlationId);
             events.add("markTimedOut " + correlationId);
+        }
+
+        // The result of a request comes, here an error, and this does with it what the native side
+        // does. A request that is marked has its result dropped, and the mark goes with it. Any
+        // other result is handed to the registry, and if the registry had no use for it, a mark of
+        // the request is taken out.
+        void resultComes(long correlationId) {
+            if (marks.remove(correlationId)) {
+                events.add("dropped " + correlationId);
+                return;
+            }
+            if (!AsyncRegistry.completeCallbackWithErrorCode(correlationId, 0, "not sent")) {
+                marks.remove(correlationId);
+            }
+            events.add("handed over " + correlationId);
         }
     }
 
@@ -100,8 +121,11 @@ public class AsyncRegistryTest {
         id[0] = AsyncRegistry.register(future, 0, 42L, 30);
 
         assertEquals("reply", future.get(10, TimeUnit.SECONDS));
-        awaitEvents(notice, 2);
-        assertEquals(Arrays.asList("abandon 42 " + id[0], "forget " + id[0]), notice.events);
+        awaitEvents(notice, 3);
+        assertEquals(
+                Arrays.asList("abandon 42 " + id[0], "markTimedOut " + id[0], "forget " + id[0]),
+                notice.events);
+        assertEquals(Collections.emptySet(), notice.marks, "the mark was not taken back");
     }
 
     @Test
@@ -122,8 +146,11 @@ public class AsyncRegistryTest {
                 assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
         assertInstanceOf(TimeoutException.class, error.getCause());
         assertEquals("Request timed out", error.getCause().getMessage());
-        awaitEvents(notice, 2);
-        assertEquals(Arrays.asList("abandon 42 " + id[0], "forget " + id[0]), notice.events);
+        awaitEvents(notice, 3);
+        assertEquals(
+                Arrays.asList("abandon 42 " + id[0], "markTimedOut " + id[0], "forget " + id[0]),
+                notice.events);
+        assertEquals(Collections.emptySet(), notice.marks, "the mark was not taken back");
 
         // An error that arrives when no timer is at work is the error the caller gets.
         CompletableFuture<Object> other = new CompletableFuture<>();
@@ -132,6 +159,36 @@ public class AsyncRegistryTest {
         ExecutionException otherError =
                 assertThrows(ExecutionException.class, () -> other.get(10, TimeUnit.SECONDS));
         assertInstanceOf(RequestException.class, otherError.getCause());
+    }
+
+    @Test
+    void timeout_leavesNoMarkWhenTheResultComesWhileTheFutureCompletes() throws Exception {
+        // The native side marks a request that timed out, and takes the mark out when the result
+        // of the request comes. Nothing else comes for the request after that, so a mark that goes
+        // in later stays for as long as the process lives. Here the result comes as late as it
+        // can: from what the caller chained to the future, which runs while the timer completes
+        // it. The mark has to be in by then.
+        //
+        // Nothing waits for the future with get() until the three events are in. A thread that
+        // waits in get() runs what was chained to the future too, once it wakes up, and it can run
+        // it after the timer went on. The result would then come after the mark whatever the order
+        // of the timer is, and this test would pass with a mark that goes in too late.
+        RecordingNotice notice = new RecordingNotice();
+        AsyncRegistry.timeoutNotice = notice;
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        long[] id = new long[1];
+        future.whenComplete((value, failure) -> notice.resultComes(id[0]));
+
+        id[0] = AsyncRegistry.register(future, 0, 42L, 30);
+
+        awaitEvents(notice, 3);
+        assertEquals(
+                Arrays.asList("abandon 42 " + id[0], "markTimedOut " + id[0], "dropped " + id[0]),
+                notice.events);
+        assertEquals(Collections.emptySet(), notice.marks, "a mark stayed");
+        ExecutionException error =
+                assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+        assertInstanceOf(TimeoutException.class, error.getCause());
     }
 
     @Test

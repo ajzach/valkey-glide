@@ -263,10 +263,16 @@ public final class AsyncRegistry {
         /** The caller of the request is about to be told that it timed out. */
         void abandon(long clientHandle, long correlationId);
 
-        /** The future was completed first, by the reply or by an error: the notice is taken back. */
+        /**
+         * The future was completed first, by the reply or by an error: the notice is taken back, and
+         * the mark of {@link #markTimedOut} with it.
+         */
         void forget(long correlationId);
 
-        /** The future of the request was completed with the timeout. */
+        /**
+         * The future of the request is about to be completed with the timeout: the native side drops
+         * the result of the request when it comes, and takes the mark out then.
+         */
         void markTimedOut(long correlationId);
     }
 
@@ -288,13 +294,21 @@ public final class AsyncRegistry {
                 }
             };
 
-    /** The two steps of a timeout: the native client is told, and then the future completes. */
+    /**
+     * The steps of a timeout: the native client is told, the request is marked as timed out, and then
+     * the future completes.
+     *
+     * <p>The mark goes in before the future completes. The native side takes it out when the result
+     * of the request comes, and that can be at any moment from here on: a mark that went in after
+     * that result would stay for as long as the process lives, because nothing else comes for the
+     * request. If the future was completed first, the mark is of no use, and {@code forget} takes it
+     * out with the notice.
+     */
     private static void tellAndComplete(
             TimeoutNotice notice, long clientHandle, long id, CompletableFuture<Object> future) {
         notice.abandon(clientHandle, id);
-        if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
-            notice.markTimedOut(id);
-        } else {
+        notice.markTimedOut(id);
+        if (!future.completeExceptionally(new TimeoutException("Request timed out"))) {
             notice.forget(id);
         }
     }

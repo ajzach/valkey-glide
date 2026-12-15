@@ -114,6 +114,19 @@ fn get_timed_out_callbacks() -> &'static dashmap::DashMap<jlong, ()> {
     TIMED_OUT_CALLBACKS.get_or_init(dashmap::DashMap::new)
 }
 
+/// The timer of Java is about to complete the future of the request `callback_id` with a
+/// timeout: the result of the request is dropped when it comes, without calling Java.
+///
+/// Java calls it before it completes the future. Nothing but the request itself would ever
+/// take the mark out, so every way that the request can end takes it out:
+/// - its result comes after the mark: it is dropped, and the mark with it
+///   ([`process_callback_job_with_env`]);
+/// - its result came before the mark and completed the future: the timer loses the future
+///   and takes the mark back ([`take_back_timeout`]);
+/// - its result came before the mark, and the timer completed the future before Java was
+///   handed that result: Java has no use for it, and says so ([`after_handing_over`]);
+/// - an entry failed it on the thread of its caller, so it has no task and no other result:
+///   the entry takes the mark out once Java was told ([`ForgetFailedInEntryOnDrop`]).
 pub fn mark_callback_timed_out(callback_id: jlong) {
     let registry = get_timed_out_callbacks();
     registry.insert(callback_id, ());
@@ -122,6 +135,25 @@ pub fn mark_callback_timed_out(callback_id: jlong) {
 fn take_timed_out_callback(callback_id: jlong) -> bool {
     let registry = get_timed_out_callbacks();
     registry.remove(&callback_id).is_some()
+}
+
+/// The timer of Java lost the future of the request `callback_id`: the reply, or an error,
+/// completed it first. Takes back what the timer gave for the request: the notice that it
+/// was given up ([`forget_abandoned_request`]) and the mark of a request that timed out.
+pub fn take_back_timeout(callback_id: jlong) {
+    forget_abandoned_request(callback_id);
+    take_timed_out_callback(callback_id);
+}
+
+/// Java was handed the result of the request `callback_id`, and `completed` is whether it
+/// completed the future with it. If it did not, the future was complete already. When that
+/// was the work of the timer of Java, the timer had marked the request before. This result
+/// came before that mark, or it would have been dropped and not handed over, and no other
+/// result comes for the request: the mark is taken out here.
+fn after_handing_over(callback_id: jlong, completed: bool) {
+    if !completed {
+        take_timed_out_callback(callback_id);
+    }
 }
 
 // =========================
@@ -330,20 +362,22 @@ impl Drop for ForgetRequestOnDrop {
     }
 }
 
-/// Forgets the request `callback_id` when an entry that failed it on the thread of its
-/// caller is done handing the failure to Java.
+/// Forgets the request `callback_id`, and takes out its mark of a request that timed out,
+/// when an entry that failed it on the thread of its caller is done handing the failure to
+/// Java.
 ///
 /// Such a request has no task, and its failure does not go through the callback workers:
-/// neither of the two that forget a request sees it. Had the timer of Java run out while
-/// the entry was at work, the notice would stay here and in the client until the client is
-/// closed. It forgets on drop, after Java was told, for the reason the callback workers
-/// forget after it: a notice that Java gives later finds its future completed, and Java
-/// takes it back.
+/// neither of the two that forget a request sees it, and no result of it comes that would
+/// take the mark out. Had the timer of Java run out while the entry was at work, the notice
+/// would stay here and in the client until the client is closed, and the mark for as long
+/// as the process lives. It takes both back on drop, after Java was told, for the reason
+/// the callback workers forget after it: a notice that Java gives later finds its future
+/// completed, and Java takes it back, the mark with it.
 pub(crate) struct ForgetFailedInEntryOnDrop(pub(crate) jlong);
 
 impl Drop for ForgetFailedInEntryOnDrop {
     fn drop(&mut self) {
-        forget_abandoned_request(self.0);
+        take_back_timeout(self.0);
     }
 }
 
@@ -811,7 +845,7 @@ pub fn complete_java_callback(
 ) -> Result<()> {
     let method_cache = get_method_cache(env)?;
 
-    unsafe {
+    let answer = unsafe {
         env.call_static_method_unchecked(
             &method_cache.async_handle_table_class,
             method_cache.complete_callback_method,
@@ -822,6 +856,7 @@ pub fn complete_java_callback(
             ],
         )
     }?;
+    after_handing_over(callback_id, answer.z()?);
 
     Ok(())
 }
@@ -836,7 +871,7 @@ pub fn complete_java_callback_with_error_code(
     let method_cache = get_method_cache(env)?;
     let _ = env.push_local_frame(4);
     let error_string = env.new_string(error)?;
-    unsafe {
+    let answer = unsafe {
         env.call_static_method_unchecked(
             &method_cache.async_handle_table_class,
             method_cache.complete_error_with_code_method,
@@ -848,7 +883,9 @@ pub fn complete_java_callback_with_error_code(
             ],
         )
     }?;
+    let completed = answer.z()?;
     let _ = unsafe { env.pop_local_frame(&JObject::null()) };
+    after_handing_over(callback_id, completed);
     Ok(())
 }
 
@@ -1385,6 +1422,62 @@ mod tests {
             i32::from_be_bytes(bytes[null_offset + 1..null_offset + 5].try_into().unwrap()),
             -1
         );
+    }
+}
+
+#[cfg(test)]
+mod timed_out_mark_tests {
+    //! Who takes out the mark of a request that timed out in Java, so that none stays for
+    //! as long as the process lives. The ids are of this module alone: the marks are shared
+    //! by the whole process.
+
+    use super::*;
+
+    fn is_marked(callback_id: jlong) -> bool {
+        get_timed_out_callbacks().contains_key(&callback_id)
+    }
+
+    #[test]
+    fn the_result_that_comes_after_the_mark_takes_it_out() {
+        mark_callback_timed_out(920_001);
+        assert!(take_timed_out_callback(920_001));
+        assert!(!is_marked(920_001));
+        assert!(!take_timed_out_callback(920_001));
+    }
+
+    #[test]
+    fn the_timer_that_lost_the_future_takes_its_mark_back() {
+        mark_callback_timed_out(920_002);
+        take_back_timeout(920_002);
+        assert!(!is_marked(920_002));
+    }
+
+    #[test]
+    fn a_result_that_java_had_no_use_for_takes_the_mark_out() {
+        // The result passed the look at the marks before the timer put this one in, and the
+        // timer completed the future before Java was handed the result.
+        mark_callback_timed_out(920_003);
+        after_handing_over(920_003, false);
+        assert!(!is_marked(920_003));
+    }
+
+    #[test]
+    fn a_result_that_completed_the_future_leaves_the_mark_to_the_timer() {
+        // The timer loses the future after this, and takes the mark back itself.
+        mark_callback_timed_out(920_004);
+        after_handing_over(920_004, true);
+        assert!(is_marked(920_004));
+        take_back_timeout(920_004);
+        assert!(!is_marked(920_004));
+    }
+
+    #[test]
+    fn an_entry_that_failed_the_request_takes_the_mark_out() {
+        // The timer of Java ran out while the entry was at work, and won the future. The
+        // request has no task, so no result of it comes that would take the mark out.
+        mark_callback_timed_out(920_005);
+        drop(ForgetFailedInEntryOnDrop(920_005));
+        assert!(!is_marked(920_005));
     }
 }
 

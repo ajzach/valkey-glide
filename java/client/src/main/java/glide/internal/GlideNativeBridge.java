@@ -148,7 +148,11 @@ public class GlideNativeBridge {
             boolean expectUtf8Response,
             long callbackId);
 
-    /** Mark a callback as timed out on the native side. */
+    /**
+     * Mark a callback as timed out on the native side: the result of its request is dropped when it
+     * comes, and the mark goes with it. Call it before completing the future of the request with the
+     * timeout, and call {@link #forgetAbandonedRequest} if the future was completed first.
+     */
     public static native void markTimedOut(long callbackId);
 
     /**
@@ -159,8 +163,8 @@ public class GlideNativeBridge {
     public static native void abandonRequest(long clientPtr, long callbackId);
 
     /**
-     * Takes back the notice of {@link #abandonRequest} for a request whose reply had completed its
-     * future first.
+     * Takes back the notice of {@link #abandonRequest} and the mark of {@link #markTimedOut} for a
+     * request whose reply had completed its future first.
      */
     public static native void forgetAbandonedRequest(long callbackId);
 
