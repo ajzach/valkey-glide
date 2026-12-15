@@ -252,6 +252,258 @@ func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 	}
 }
 
+// abandonNotices records the notices that the client gives the core when a caller stops waiting, in place of the FFI.
+type abandonNotices struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (notices *abandonNotices) add(event string) {
+	notices.mu.Lock()
+	notices.events = append(notices.events, event)
+	notices.mu.Unlock()
+}
+
+func (notices *abandonNotices) all() []string {
+	notices.mu.Lock()
+	defer notices.mu.Unlock()
+	return append([]string(nil), notices.events...)
+}
+
+// watchAbandonNotices replaces the two FFI calls of the notice until the test ends. onAbandon, if not nil, runs
+// inside the notice, where the real call would be waiting for the core.
+func watchAbandonNotices(t *testing.T, onAbandon func(requestID uintptr)) *abandonNotices {
+	t.Helper()
+	notices := &abandonNotices{}
+	abandon, forget := abandonRequestInCore, forgetAbandonedRequestInCore
+	abandonRequestInCore = func(_ unsafe.Pointer, requestID uintptr) {
+		if onAbandon != nil {
+			onAbandon(requestID)
+		}
+		notices.add("abandon")
+	}
+	forgetAbandonedRequestInCore = func(_ unsafe.Pointer, _ uintptr) {
+		notices.add("forget")
+	}
+	t.Cleanup(func() {
+		abandonRequestInCore, forgetAbandonedRequestInCore = abandon, forget
+	})
+	return notices
+}
+
+// isRegistered reports whether requestID is still in the registry, without claiming it.
+func isRegistered(requestID uintptr) bool {
+	shard := requestRegistryShardFor(requestID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	_, ok := shard.requests[requestID]
+	return ok
+}
+
+// deliverReply does what the callback of a request does: it claims the request and hands its reply over.
+func deliverReply(requestID uintptr) {
+	if resultChannel, ok := takeRequest(requestID); ok {
+		resultChannel <- payload{}
+	}
+}
+
+// openClient returns a client that looks open: its core pointer is not nil, and nothing dereferences it.
+func openClient(pending ...uintptr) *baseClient {
+	client := &baseClient{
+		pending:    map[uintptr]struct{}{},
+		mu:         &sync.Mutex{},
+		coreClient: unsafe.Pointer(new(byte)),
+	}
+	for _, requestID := range pending {
+		client.pending[requestID] = struct{}{}
+	}
+	return client
+}
+
+// TestWaitForResponseTellsTheCoreBeforeItClaimsACancelledRequest verifies the order that leaves no notice behind:
+// the core is told while the request can still be claimed by its callback, and before the call returns.
+func TestWaitForResponseTellsTheCoreBeforeItClaimsACancelledRequest(t *testing.T) {
+	resultChannel := make(chan payload, 1)
+	requestID := registerRequest(resultChannel)
+	client := openClient(requestID)
+	var toldID uintptr
+	var registeredWhenTold bool
+	notices := watchAbandonNotices(t, func(id uintptr) {
+		toldID = id
+		registeredWhenTold = isRegistered(id)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+	if got := notices.all(); !reflect.DeepEqual(got, []string{"abandon"}) {
+		t.Fatalf("expected one notice and nothing taken back, got %v", got)
+	}
+	if toldID != requestID {
+		t.Fatalf("the core was told about request %d, not %d", toldID, requestID)
+	}
+	if !registeredWhenTold {
+		t.Fatal("the core must be told before the request is claimed")
+	}
+	if isRegistered(requestID) {
+		t.Fatal("cancelled request must be removed from the registry")
+	}
+	if _, pending := client.pending[requestID]; pending {
+		t.Fatal("cancelled request must be removed from the client's pending set")
+	}
+}
+
+// TestWaitForResponseTakesTheNoticeBackWhenTheCallbackAlreadyRan verifies that a notice given for a request whose
+// callback had run, which the core will not forget on its own any more, is taken back and its response released.
+func TestWaitForResponseTakesTheNoticeBackWhenTheCallbackAlreadyRan(t *testing.T) {
+	resultChannel := make(chan payload)
+	requestID := registerRequest(resultChannel)
+	if _, ok := takeRequest(requestID); !ok { // the callback of the request claims it first
+		t.Fatal("expected callback to claim the registered request")
+	}
+	client := openClient(requestID)
+	notices := watchAbandonNotices(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+	if got := notices.all(); !reflect.DeepEqual(got, []string{"abandon", "forget"}) {
+		t.Fatalf("expected the notice and then its taking back, got %v", got)
+	}
+
+	delivered := make(chan struct{})
+	go func() {
+		resultChannel <- payload{}
+		close(delivered)
+	}()
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("expected cancellation cleanup to drain the callback response")
+	}
+}
+
+// TestWaitForResponseDoesNotTellTheCoreWhenTheReplyArrives verifies that a request that is answered costs no notice.
+func TestWaitForResponseDoesNotTellTheCoreWhenTheReplyArrives(t *testing.T) {
+	resultChannel := make(chan payload, 1)
+	requestID := registerRequest(resultChannel)
+	client := openClient(requestID)
+	notices := watchAbandonNotices(t, nil)
+	deliverReply(requestID)
+
+	if _, err := client.waitForResponse(context.Background(), requestID, resultChannel); err != nil {
+		t.Fatalf("expected the response, got %v", err)
+	}
+	if got := notices.all(); len(got) != 0 {
+		t.Fatalf("expected no notice, got %v", got)
+	}
+}
+
+// TestWaitForResponseDoesNotCallTheCoreOfAClosedClient verifies that cancellation after Close never reaches the FFI,
+// whose client pointer is no longer valid, whether or not the callback of the request had run.
+func TestWaitForResponseDoesNotCallTheCoreOfAClosedClient(t *testing.T) {
+	notices := watchAbandonNotices(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, callbackRan := range []bool{false, true} {
+		resultChannel := make(chan payload, 1)
+		requestID := registerRequest(resultChannel)
+		if callbackRan {
+			if _, ok := takeRequest(requestID); !ok {
+				t.Fatal("expected callback to claim the registered request")
+			}
+		}
+		client := &baseClient{mu: &sync.Mutex{}} // closed: no core client, no pending set
+
+		_, err := client.waitForResponse(ctx, requestID, resultChannel)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation, got %v", err)
+		}
+		if callbackRan {
+			resultChannel <- payload{} // what the callback delivers, drained by the cleanup
+		}
+	}
+	if got := notices.all(); len(got) != 0 {
+		t.Fatalf("expected no call into the core of a closed client, got %v", got)
+	}
+}
+
+// TestAbandonNoticeLeavesNothingBehindUnderConcurrentCallbacks races cancellations against callbacks, with a stand-in
+// for the core that keeps the notices as the core does: a notice stays until the task of its request ends, after its
+// callback, or until the client takes it back. Whatever the order, no notice may be left when every request is over.
+func TestAbandonNoticeLeavesNothingBehindUnderConcurrentCallbacks(t *testing.T) {
+	const requests = 2000
+	var coreMu sync.Mutex
+	abandoned := map[uintptr]struct{}{}
+	abandon, forget := abandonRequestInCore, forgetAbandonedRequestInCore
+	abandonRequestInCore = func(_ unsafe.Pointer, requestID uintptr) {
+		coreMu.Lock()
+		abandoned[requestID] = struct{}{}
+		coreMu.Unlock()
+	}
+	forgetAbandonedRequestInCore = func(_ unsafe.Pointer, requestID uintptr) {
+		coreMu.Lock()
+		delete(abandoned, requestID)
+		coreMu.Unlock()
+	}
+	t.Cleanup(func() {
+		abandonRequestInCore, forgetAbandonedRequestInCore = abandon, forget
+	})
+
+	client := openClient()
+	var cancelled, answered atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		resultChannel := make(chan payload, 1)
+		client.mu.Lock()
+		requestID := client.beginRequest(resultChannel)
+		client.mu.Unlock()
+		ctx, cancel := context.WithCancel(context.Background())
+		wg.Add(3)
+		go func() { // the caller
+			defer wg.Done()
+			if _, err := client.waitForResponse(ctx, requestID, resultChannel); err != nil {
+				cancelled.Add(1)
+			} else {
+				answered.Add(1)
+			}
+		}()
+		go func() { // the caller's deadline
+			defer wg.Done()
+			cancel()
+		}()
+		go func() { // the task of the request in the core: its callback, and then it forgets the request
+			defer wg.Done()
+			deliverReply(requestID)
+			forgetAbandonedRequestInCore(nil, requestID)
+		}()
+	}
+	wg.Wait()
+
+	coreMu.Lock()
+	left := len(abandoned)
+	coreMu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d notices were left in the core after every request ended", left)
+	}
+	if cancelled.Load()+answered.Load() != requests {
+		t.Fatalf("expected %d calls to return, got %d", requests, cancelled.Load()+answered.Load())
+	}
+	client.mu.Lock()
+	pending := len(client.pending)
+	client.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("expected no pending request, got %d", pending)
+	}
+	t.Logf("%d calls were cancelled and %d were answered", cancelled.Load(), answered.Load())
+}
+
 // TestLateSuccessCallbackAfterClientCloseIsDropped verifies that Close discards late successes.
 func TestLateSuccessCallbackAfterClientCloseIsDropped(t *testing.T) {
 	resultChannel := make(chan payload, 1)

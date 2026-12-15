@@ -296,7 +296,45 @@ func discardResponse(resultChannel chan payload) {
 	}
 }
 
+// abandonRequestInCore and forgetAbandonedRequestInCore are the two FFI calls of the notice that the caller of a
+// request stopped waiting for it. They are variables so that tests can watch them without a core client.
+var (
+	abandonRequestInCore = func(coreClient unsafe.Pointer, requestID uintptr) {
+		C.abandon_request(coreClient, C.uintptr_t(requestID))
+	}
+	forgetAbandonedRequestInCore = func(coreClient unsafe.Pointer, requestID uintptr) {
+		C.forget_abandoned_request(coreClient, C.uintptr_t(requestID))
+	}
+)
+
+// abandonRequest tells the core that the caller of requestID stopped waiting for its reply, and removes the request
+// from the client's pending set. When it returns, what the core had not written of the request yet will not be sent,
+// so the request cannot take effect after what its caller does next. A closed client has no core left to tell.
+func (client *baseClient) abandonRequest(requestID uintptr) {
+	client.mu.Lock()
+	if client.coreClient != nil {
+		abandonRequestInCore(client.coreClient, requestID)
+	}
+	if client.pending != nil {
+		delete(client.pending, requestID)
+	}
+	client.mu.Unlock()
+}
+
+// forgetAbandonedRequest takes back the notice of abandonRequest for a request whose callback had already run. The
+// core forgets a request when its callback returns, and that callback will not return again.
+func (client *baseClient) forgetAbandonedRequest(requestID uintptr) {
+	client.mu.Lock()
+	if client.coreClient != nil {
+		forgetAbandonedRequestInCore(client.coreClient, requestID)
+	}
+	client.mu.Unlock()
+}
+
 // waitForResponse returns a response or handles cancellation without retaining an FFI response.
+//
+// A cancelled request is given up in the core before this returns: a write that was not sent yet is then never sent,
+// so it cannot be applied after what the caller does next, such as reading the keys it would have written.
 func (client *baseClient) waitForResponse(
 	ctx context.Context,
 	requestID uintptr,
@@ -304,8 +342,12 @@ func (client *baseClient) waitForResponse(
 ) (payload, error) {
 	select {
 	case <-ctx.Done():
-		client.removePendingRequest(requestID)
+		// The core is told before the request is claimed. If its callback ran meanwhile, that is seen below and
+		// the notice is taken back. Claimed first, the core could forget the request between the claim and the
+		// notice, and the notice would stay in the core for ever.
+		client.abandonRequest(requestID)
 		if _, claimed := takeRequest(requestID); !claimed {
+			client.forgetAbandonedRequest(requestID)
 			go discardResponse(resultChannel)
 		}
 		return payload{}, ctx.Err()
