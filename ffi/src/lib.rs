@@ -6083,8 +6083,18 @@ unsafe fn execute_command(
         }
     };
 
-    // Inflight tracking is handled by send_command(), which reserves its own slot.
     let mut client = client_adapter.core.client.clone();
+
+    // The in-flight slot of the request is taken here, on the thread of the caller, before
+    // the task of the request exists: a request that waits for the first turn of its task
+    // counts for the limit of in-flight requests, and the wait counts for its timeout.
+    // `None` for a command that takes no slot because the client may answer it itself.
+    let request_entry = match client.enter_request(&cmd) {
+        Ok(request_entry) => request_entry,
+        Err(err) => {
+            return unsafe { client_adapter.handle_redis_error(err, request_id) };
+        }
+    };
 
     // Abandon monitor integration: for pool-borrowed clients refresh the inactivity
     // timer on every command, and mark blocking commands so the monitor skips them
@@ -6123,7 +6133,14 @@ unsafe fn execute_command(
             #[cfg(feature = "pool-support")]
             let _unmark_guard = unmark_guard;
             // No pool support — blocking flag guard not needed (blocking_flag is always None).
-            let result = client.send_command(&mut cmd, routing_info).await;
+            let result = match request_entry {
+                Some(request_entry) => {
+                    client
+                        .send_command_entered(request_entry, &mut cmd, routing_info)
+                        .await
+                }
+                None => client.send_command(&mut cmd, routing_info).await,
+            };
             // Refresh activity BEFORE the UnmarkOnDrop guard fires so the abandon
             // monitor never observes counter=0 with a stale borrowed_at.
             // UnmarkOnDrop handles the counter decrement on all exit paths
@@ -10396,3 +10413,267 @@ pub use pool_ffi::*;
 
 mod rdma_ffi;
 pub use rdma_ffi::*;
+
+#[cfg(all(test, not(miri)))]
+mod tests_request_entry {
+    //! A request takes its in-flight slot and starts its timeout when its caller makes it,
+    //! not on the first turn of its task. Through the entry of a command, against a node
+    //! that only this test listens on, with the only worker thread of the runtime kept
+    //! busy so that no task of a request gets a turn.
+
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A node that owns every slot. It answers the handshake of a client and `CLUSTER
+    /// SLOTS`, a nil to each key of a `GET` or an `MGET` and `OK` to the rest, and keeps
+    /// what it got.
+    struct FakeNode {
+        port: u16,
+        got: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeNode {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let received = got.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let received = received.clone();
+                    let slots = slots.clone();
+                    std::thread::spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                received.lock().unwrap().push(words.join(" "));
+                                let reply = match words[0].to_ascii_uppercase().as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "CLUSTER" => slots.clone(),
+                                    "GET" => "$-1\r\n".to_string(),
+                                    "MGET" => {
+                                        format!("*{}\r\n", words.len() - 1)
+                                            + &"$-1\r\n".repeat(words.len() - 1)
+                                    }
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, got }
+        }
+
+        /// How many times the node got a command that starts with `command`.
+        fn got(&self, command: &str) -> usize {
+            self.got
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|got| got.starts_with(command))
+                .count()
+        }
+
+        /// A client of the node as the Go client creates it: asynchronous and with
+        /// callbacks, with `limit` in-flight requests and a request timeout of `timeout`
+        /// milliseconds.
+        fn client(&self, limit: u32, timeout: u32) -> *const c_void {
+            let mut request = connection_request::ConnectionRequest::new();
+            request.cluster_mode_enabled = true;
+            request.inflight_requests_limit = limit;
+            request.request_timeout = timeout;
+            request.protocol = connection_request::ProtocolVersion::RESP2.into();
+            let mut address = connection_request::NodeAddress::new();
+            address.host = "127.0.0.1".into();
+            address.port = self.port.into();
+            request.addresses.push(address);
+            let bytes = request.write_to_bytes().unwrap();
+            let client_type = ClientType::AsyncClient {
+                success_callback: succeeded,
+                failure_callback: failed,
+                allow_stack_response: false,
+            };
+            create_client_internal(&bytes, client_type, None, None, None, 0, 0)
+                .unwrap_or_else(|error| panic!("no client of the fake node: {}", error.message))
+                .cast()
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    /// How a request ended.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Reply,
+        Timeout,
+        Error(String),
+    }
+
+    /// How each request ended, by its id. The tests of this module run at the same time,
+    /// so each one uses ids of its own.
+    static OUTCOMES: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C-unwind" fn succeeded(id: usize, response: *const CommandResponse) {
+        unsafe { free_command_response(response.cast_mut()) };
+        OUTCOMES.lock().unwrap().push((id, Outcome::Reply));
+    }
+
+    unsafe extern "C-unwind" fn failed(
+        id: usize,
+        message: *const c_char,
+        error_type: RequestErrorType,
+    ) {
+        let outcome = if matches!(error_type, RequestErrorType::Timeout) {
+            Outcome::Timeout
+        } else {
+            let message = unsafe { CStr::from_ptr(message) };
+            Outcome::Error(message.to_string_lossy().into_owned())
+        };
+        OUTCOMES.lock().unwrap().push((id, outcome));
+    }
+
+    /// How the request `id` ended, if its callback has run.
+    fn outcome_now(id: usize) -> Option<Outcome> {
+        let mut outcomes = OUTCOMES.lock().unwrap();
+        let at = outcomes.iter().position(|(of, _)| *of == id)?;
+        Some(outcomes.remove(at).1)
+    }
+
+    /// Waits for the callback of the request `id` and returns how the request ended.
+    fn outcome(id: usize) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(outcome) = outcome_now(id) {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "no callback for request {id}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Sends one command through [`command`], the entry of a single command.
+    fn send(client: *const c_void, id: usize, request_type: RequestType, args: &[&[u8]]) {
+        let pointers: Vec<usize> = args.iter().map(|arg| arg.as_ptr() as usize).collect();
+        let lengths: Vec<c_ulong> = args.iter().map(|arg| arg.len() as c_ulong).collect();
+        let result = unsafe {
+            command(
+                client,
+                id,
+                request_type,
+                args.len() as c_ulong,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(
+            result.is_null(),
+            "an asynchronous client answers by callback"
+        );
+    }
+
+    /// Keeps the only worker thread of the runtime of `client` busy, so that no task gets
+    /// a turn, until the returned sender is dropped.
+    fn hold_the_runtime(client: *const c_void) -> std::sync::mpsc::Sender<()> {
+        let adapter = unsafe { &*(client as *const ClientAdapter) };
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        adapter.runtime.spawn(async move {
+            started.send(()).unwrap();
+            let _ = released.recv();
+        });
+        has_started.recv().unwrap();
+        release
+    }
+
+    #[test]
+    fn a_request_over_the_limit_is_refused_when_its_caller_makes_it() {
+        let node = FakeNode::start();
+        let client = node.client(2, 5_000);
+        let release = hold_the_runtime(client);
+
+        send(client, 7_001, RequestType::Get, &[b"key"]);
+        send(client, 7_002, RequestType::Get, &[b"key"]);
+        send(client, 7_003, RequestType::Get, &[b"key"]);
+
+        // No task of a request has had a turn, and the call of the third has returned with
+        // its error: the two before it hold the two in-flight slots.
+        let Some(Outcome::Error(message)) = outcome_now(7_003) else {
+            panic!("the third request was not refused when it was made");
+        };
+        assert!(
+            message.contains("Reached maximum inflight requests"),
+            "{message}"
+        );
+        assert_eq!(outcome_now(7_001), None);
+        assert_eq!(outcome_now(7_002), None);
+
+        drop(release);
+        assert_eq!(outcome(7_001), Outcome::Reply);
+        assert_eq!(outcome(7_002), Outcome::Reply);
+        assert_eq!(node.got("GET"), 2);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_request_that_waited_for_its_turn_longer_than_its_timeout_is_not_sent() {
+        let node = FakeNode::start();
+        let client = node.client(1_000, 100);
+        let release = hold_the_runtime(client);
+
+        send(client, 7_101, RequestType::Set, &[b"key", b"value"]);
+        // Its task gets its first turn after the timeout of the request.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(release);
+
+        assert_eq!(outcome(7_101), Outcome::Timeout);
+        assert_eq!(node.got("SET"), 0);
+
+        // The next one has its whole timeout.
+        send(client, 7_102, RequestType::Set, &[b"key", b"value"]);
+        assert_eq!(outcome(7_102), Outcome::Reply);
+        assert_eq!(node.got("SET"), 1);
+        unsafe { close_client(client) };
+    }
+}

@@ -7,6 +7,44 @@
 use super::{Client, ClientWrapper, circuit_breaker_open};
 use redis::RedisResult;
 use redis::cluster_async::InflightSlot;
+use std::time::{Duration, Instant};
+
+/// The place of a request among the in-flight requests of a client, taken when its caller
+/// made it ([`Client::enter_request`]), with the time at which it was taken.
+///
+/// A binding that hands its requests to tasks of a runtime takes it on the thread of the
+/// caller, before the task exists. A request that waits for the first turn of its task
+/// then counts for the limit of in-flight requests, and the wait counts for its timeout.
+pub struct RequestEntry {
+    slot: InflightSlot,
+    entered: Instant,
+}
+
+impl RequestEntry {
+    pub(super) fn new(slot: InflightSlot) -> Self {
+        Self {
+            slot,
+            entered: Instant::now(),
+        }
+    }
+
+    /// Called on the first turn of the task of the request: what it waited for that turn
+    /// is fixed here, so that what the client does for the request from then on, such as
+    /// connecting a lazy client, is not counted as a wait.
+    pub(super) fn at_its_first_turn(self) -> EnteredRequest {
+        EnteredRequest {
+            slot: self.slot,
+            waited: self.entered.elapsed(),
+        }
+    }
+}
+
+/// A request that took its place when its caller made it, on the first turn of its task:
+/// its in-flight slot and how long it waited for that turn.
+pub(super) struct EnteredRequest {
+    slot: InflightSlot,
+    waited: Duration,
+}
 
 /// The client and in-flight slot a command is sent with, held once the circuit
 /// breaker and the in-flight limit have let it through.
@@ -15,6 +53,9 @@ pub(super) struct DispatchPermit {
     /// `None` once `attach_slot_to` (`rdma` feature only) has moved the slot
     /// onto a command.
     slot: Option<InflightSlot>,
+    /// How long the request waited for the first turn of its task, if it took its place
+    /// when its caller made it ([`Client::enter_request`]).
+    waited: Option<Duration>,
 }
 
 /// A command the circuit breaker has let through, before it takes an in-flight
@@ -57,7 +98,17 @@ impl Admission {
         Ok(DispatchPermit {
             client: self.client,
             slot: Some(slot),
+            waited: None,
         })
+    }
+
+    /// The permit of a request that took its in-flight slot when its caller made it.
+    pub(super) fn with_entry(self, request: EnteredRequest) -> DispatchPermit {
+        DispatchPermit {
+            client: self.client,
+            slot: Some(request.slot),
+            waited: Some(request.waited),
+        }
     }
 }
 
@@ -79,6 +130,12 @@ impl DispatchPermit {
                 slot,
             ));
         }
+    }
+
+    /// How long the request waited for the first turn of its task, if it took its place
+    /// when its caller made it.
+    pub(super) fn waited(&self) -> Option<Duration> {
+        self.waited
     }
 
     /// The client, and the slot unless `attach_slot_to` (`rdma` feature only)

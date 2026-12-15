@@ -44,7 +44,8 @@ use self::value_conversion::{
 mod cmd_name;
 use self::cmd_name::{CmdName, name_bytes};
 mod dispatch_permit;
-use dispatch_permit::{Admission, DispatchPermit};
+pub use dispatch_permit::RequestEntry;
+use dispatch_permit::{Admission, DispatchPermit, EnteredRequest};
 #[cfg(feature = "rdma")]
 mod rdma;
 #[cfg(feature = "rdma")]
@@ -972,7 +973,18 @@ fn get_request_timeout_named(
     command: &[u8],
     default_timeout: Duration,
 ) -> RedisResult<Option<Duration>> {
-    let timeout = match command {
+    Ok(match request_timeout_option(cmd, command)? {
+        RequestTimeoutOption::NoTimeout => None,
+        RequestTimeoutOption::ClientConfig => Some(default_timeout),
+        RequestTimeoutOption::BlockingCommand(blocking_cmd_duration) => Some(blocking_cmd_duration),
+    })
+}
+
+/// Where the timeout of the command with this uppercased name comes from: the
+/// configuration of the client, the time that a command that blocks gives the server, or
+/// nowhere.
+fn request_timeout_option(cmd: &Cmd, command: &[u8]) -> RedisResult<RequestTimeoutOption> {
+    match command {
         b"BLPOP" | b"BRPOP" | b"BLMOVE" | b"BZPOPMAX" | b"BZPOPMIN" | b"BRPOPLPUSH" => {
             get_timeout_from_cmd_arg(cmd, cmd.args_iter().len() - 1, TimeUnit::Seconds)
         }
@@ -995,14 +1007,6 @@ fn get_request_timeout_named(
         // To abort a transfer, revoke its region or call `Client::close_rdma`.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => Ok(RequestTimeoutOption::NoTimeout),
         _ => Ok(RequestTimeoutOption::ClientConfig),
-    }?;
-
-    match timeout {
-        RequestTimeoutOption::NoTimeout => Ok(None),
-        RequestTimeoutOption::ClientConfig => Ok(Some(default_timeout)),
-        RequestTimeoutOption::BlockingCommand(blocking_cmd_duration) => {
-            Ok(Some(blocking_cmd_duration))
-        }
     }
 }
 
@@ -1644,13 +1648,63 @@ impl Client {
     // Not `async fn`: the explicit `+ Send` keeps the guarantee the boxed
     // `RedisFuture` gave callers (FFI, Java, Node, Python, Rust) in the signature,
     // so a non-`Send` change fails here rather than in a binding.
-    #[allow(clippy::manual_async_fn)]
     pub fn send_command<'a>(
         &'a mut self,
         cmd: &'a mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
+        self.send_command_from(None, cmd, routing)
+    }
+
+    /// Takes the place of the request of `cmd` among the in-flight requests of the client
+    /// and starts to count its wait. It waits for nothing, so a binding can call it on the
+    /// thread of the caller, before it hands the request to a task. Fails as a command
+    /// does when every in-flight slot is taken.
+    ///
+    /// `None` for a command that the client may answer itself: such a command takes no
+    /// in-flight slot, so it needs none to enter, and is sent with [`Self::send_command`].
+    /// Any other is sent with [`Self::send_command_entered`]. Dropping the entry gives the
+    /// place back.
+    pub fn enter_request(&self, cmd: &Cmd) -> RedisResult<Option<RequestEntry>> {
+        let cmd_name = CmdName::of(cmd);
+        if self
+            .pubsub_synchronizer
+            .may_intercept_pubsub_command(name_bytes(&cmd_name))
+        {
+            return Ok(None);
+        }
+        let slot = self
+            .reserve_inflight_slot()
+            .ok_or_else(|| self.inflight_requests_exhausted())?;
+        Ok(Some(RequestEntry::new(slot)))
+    }
+
+    /// [`Self::send_command`] for a request that took its place when its caller made it
+    /// ([`Self::enter_request`]). It uses that in-flight slot instead of another, and what
+    /// it waited for the first turn of its task is taken from the request timeout of the
+    /// client: with none of it left, the request fails with the timeout error and is not
+    /// sent. The timeout of a command that blocks is not shortened, because it is the time
+    /// that the command gives the server, which starts when the command reaches it.
+    pub fn send_command_entered<'a>(
+        &'a mut self,
+        entry: RequestEntry,
+        cmd: &'a mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
+        self.send_command_from(Some(entry), cmd, routing)
+    }
+
+    /// The body of [`Self::send_command`] and [`Self::send_command_entered`].
+    #[allow(clippy::manual_async_fn)]
+    fn send_command_from<'a>(
+        &'a mut self,
+        entry: Option<RequestEntry>,
+        cmd: &'a mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
+            // The first turn of the task of the request: its wait ends here.
+            let entry = entry.map(RequestEntry::at_its_first_turn);
             // Checked first so a discarded pooled client keeps returning `ClientClosed`.
             self.reject_if_pool_discarded()?;
             reject_empty_command(cmd)?;
@@ -1662,7 +1716,8 @@ impl Client {
             // by every name-based check below instead of one `Routable::command()`
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
-            self.send_command_ungated(cmd, cmd_name, routing).await
+            self.send_command_ungated(entry, cmd, cmd_name, routing)
+                .await
         }
     }
 
@@ -1712,6 +1767,7 @@ impl Client {
     /// `cmd_name` must be `CmdName::of(cmd)`.
     async fn send_command_ungated<'a>(
         &'a mut self,
+        entry: Option<EnteredRequest>,
         cmd: &'a mut Cmd,
         cmd_name: Option<CmdName>,
         routing: Option<RoutingInfo>,
@@ -1735,7 +1791,20 @@ impl Client {
             return result;
         }
 
-        let permit = admission.reserve(self)?;
+        let permit = match entry {
+            Some(entry) => admission.with_entry(entry),
+            None => admission.reserve(self)?,
+        };
+        // A request that spent the whole timeout of the client waiting for its first turn
+        // is not sent. It is refused here, before the tracking: it is known that it did not
+        // go, so it leaves no state. `dispatch` then finds time left for every request
+        // that reaches it.
+        if permit
+            .waited()
+            .is_some_and(|waited| waited >= self.request_timeout)
+        {
+            self.request_timeout_left(cmd, name_bytes(&cmd_name), permit.waited())?;
+        }
         // After the intercept, which answers GLIDE's own pubsub commands, and
         // before the tracking, so a rejected command leaves no state.
         self.reject_write_in_read_only_named(name_bytes(&cmd_name))?;
@@ -1743,6 +1812,40 @@ impl Client {
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
         self.dispatch(permit, cmd, cmd_name, routing).await
+    }
+
+    /// The timeout of the request of `cmd`, whose uppercased name is `name`, that waited
+    /// `waited` for the first turn of its task, if it took its place when its caller made
+    /// it ([`Self::enter_request`]).
+    ///
+    /// That wait is taken from the request timeout of the client, and with none of it left
+    /// this is the timeout error. The timeout of a command that blocks is left whole: it is
+    /// the time that the command gives the server, which starts when the command reaches
+    /// it, and a client that stopped waiting earlier would lose what the server answers.
+    fn request_timeout_left(
+        &self,
+        cmd: &Cmd,
+        name: &[u8],
+        waited: Option<Duration>,
+    ) -> RedisResult<Option<Duration>> {
+        Ok(match (request_timeout_option(cmd, name)?, waited) {
+            (RequestTimeoutOption::NoTimeout, _) => None,
+            (RequestTimeoutOption::BlockingCommand(duration), _) => Some(duration),
+            (RequestTimeoutOption::ClientConfig, None) => Some(self.request_timeout),
+            (RequestTimeoutOption::ClientConfig, Some(waited)) => {
+                let left = self.request_timeout.saturating_sub(waited);
+                if left.is_zero() {
+                    if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
+                        log_error(
+                            "OpenTelemetry:timeout_error",
+                            format!("Failed to record timeout error: {e}"),
+                        );
+                    }
+                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                }
+                Some(left)
+            }
+        })
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -1760,9 +1863,10 @@ impl Client {
         cmd_name: Option<CmdName>,
         mut routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
+        let waited = permit.waited();
         let (client, slot) = permit.into_parts();
         let name = name_bytes(&cmd_name);
-        let request_timeout = get_request_timeout_named(cmd, name, self.request_timeout)?;
+        let request_timeout = self.request_timeout_left(cmd, name, waited)?;
 
         // Log at debug level when inflight usage crosses a 10% threshold.
         // Only one log per threshold crossing — zero noise when stable.
@@ -2940,6 +3044,7 @@ impl Client {
         // refresh of a token and the borrow of a pooled client send; what they keep goes
         // through an operation of the cluster client, which is never part of a request.
         redis::RequestMark::outside_of_a_request(self.send_command_ungated(
+            None,
             &mut cmd,
             cmd_name,
             Some(routing),
@@ -9086,5 +9191,319 @@ mod requests_with_a_later_part_tests {
         assert_eq!(result.unwrap(), Value::Okay);
         assert_eq!(node.got("EVALSHA"), 2);
         assert_eq!(node.got("SCRIPT"), 1);
+    }
+}
+
+#[cfg(test)]
+mod request_entry_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    /// How long the fake node takes to answer a `BLPOP`, in milliseconds: the time that
+    /// the command of the tests gives the server.
+    const BLOCKED_FOR: u64 = 1_000;
+
+    /// A node that owns every slot. It answers the handshake of a client, `CLUSTER SLOTS`,
+    /// a nil to `GET`, a nil to `BLPOP` after `BLOCKED_FOR`, and `OK` to the rest, and
+    /// keeps what it got.
+    struct FakeNode {
+        port: u16,
+        got: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeNode {
+        fn start() -> Self {
+            Self::start_slowly(Duration::ZERO)
+        }
+
+        /// A node that takes `slots_delay` to answer each `CLUSTER SLOTS`, so a client
+        /// takes at least that long to connect.
+        fn start_slowly(slots_delay: Duration) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let received = got.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let received = received.clone();
+                    let slots = slots.clone();
+                    std::thread::spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                received.lock().unwrap().push(words.join(" "));
+                                let reply = match words[0].to_ascii_uppercase().as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "CLUSTER" => {
+                                        std::thread::sleep(slots_delay);
+                                        slots.clone()
+                                    }
+                                    "GET" => "$-1\r\n".to_string(),
+                                    "BLPOP" => {
+                                        std::thread::sleep(Duration::from_millis(BLOCKED_FOR));
+                                        "*-1\r\n".to_string()
+                                    }
+                                    "INFO" => {
+                                        let info = "# Server\r\nredis_version:7.2.4\r\n";
+                                        format!("${}\r\n{info}\r\n", info.len())
+                                    }
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, got }
+        }
+
+        /// How many times the node got the command that starts with `command`.
+        fn got(&self, command: &str) -> usize {
+            self.got
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|got| got.starts_with(command))
+                .count()
+        }
+
+        /// A cluster client of the node with a limit of two in-flight requests and the
+        /// request timeout `timeout`, in milliseconds.
+        async fn client(&self, timeout: u32) -> Client {
+            self.client_that_connects(timeout, false).await
+        }
+
+        /// The same client, connected now or, if `lazy_connect`, by its first request.
+        async fn client_that_connects(&self, timeout: u32, lazy_connect: bool) -> Client {
+            let request = ConnectionRequest {
+                addresses: vec![NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: self.port,
+                    unix_socket_path: None,
+                }],
+                cluster_mode_enabled: true,
+                protocol: Some(redis::ProtocolVersion::RESP2),
+                request_timeout: Some(timeout),
+                inflight_requests_limit: Some(2),
+                lazy_connect,
+                ..Default::default()
+            };
+            Client::new(request, None)
+                .await
+                .unwrap_or_else(|error| panic!("no client of the fake node: {error}"))
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    /// Waits, for a second at most, until the client has `count` in-flight slots free.
+    async fn free_slots_become(client: &Client, count: isize) -> bool {
+        for _ in 0..100 {
+            if client.available_inflight_count() == count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn get() -> Cmd {
+        let mut get = redis::cmd("GET");
+        get.arg("key");
+        get
+    }
+
+    fn set() -> Cmd {
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        set
+    }
+
+    /// The entry of `cmd`, a command that needs an in-flight slot, into `client`.
+    fn entry_of(client: &Client, cmd: &Cmd) -> RequestEntry {
+        client
+            .enter_request(cmd)
+            .unwrap()
+            .expect("the command takes an in-flight slot")
+    }
+
+    #[tokio::test]
+    async fn a_request_holds_its_place_from_the_moment_it_enters() {
+        let node = FakeNode::start();
+        let client = node.client(5_000).await;
+
+        let first = entry_of(&client, &get());
+        let _second = entry_of(&client, &get());
+        assert_eq!(client.available_inflight_count(), 0);
+
+        // Nothing was sent yet, and the third request is refused as it enters.
+        let Err(error) = client.enter_request(&get()) else {
+            panic!("a third request entered a client with a limit of two");
+        };
+        assert_eq!(error.kind(), ErrorKind::ClientError);
+        assert!(
+            error
+                .to_string()
+                .contains("Reached maximum inflight requests"),
+            "{error}"
+        );
+
+        // A request that leaves without being sent gives its place back.
+        drop(first);
+        assert!(client.enter_request(&get()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_command_that_the_client_may_answer_itself_needs_no_place_to_enter() {
+        let node = FakeNode::start();
+        let client = node.client(5_000).await;
+        let _first = entry_of(&client, &get());
+        let _second = entry_of(&client, &get());
+
+        // As before the entry existed: such a command takes no in-flight slot, so a client
+        // with none left does not refuse it.
+        let mut subscribe = redis::cmd("SUBSCRIBE");
+        subscribe.arg("channel");
+        assert!(matches!(client.enter_request(&subscribe), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_entered_is_sent_with_the_place_it_took() {
+        let node = FakeNode::start();
+        let mut client = node.client(5_000).await;
+
+        let mut get = get();
+        let entry = entry_of(&client, &get);
+        assert_eq!(client.available_inflight_count(), 1);
+        let value = client
+            .send_command_entered(entry, &mut get, None)
+            .await
+            .unwrap();
+        assert_eq!(value, Value::Nil);
+        assert_eq!(node.got("GET"), 1);
+
+        // It took no second place, and the one it took is free again.
+        drop(get);
+        assert!(free_slots_become(&client, 2).await);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_timeout_passed_before_its_turn_is_not_sent() {
+        let node = FakeNode::start();
+        let mut client = node.client(100).await;
+
+        let mut set = set();
+        let entry = entry_of(&client, &set);
+        // Its turn comes after its timeout.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let Err(error) = client.send_command_entered(entry, &mut set, None).await else {
+            panic!("a request was sent after its timeout had passed");
+        };
+        assert!(error.is_timeout(), "{error}");
+        assert_eq!(node.got("SET"), 0);
+        assert_eq!(client.available_inflight_count(), 2);
+    }
+
+    /// `SELECT` is a command that the client tracks when it sends it.
+    #[tokio::test]
+    async fn a_request_refused_for_its_wait_is_not_tracked_as_sent() {
+        let node = FakeNode::start();
+        let mut client = node.client(100).await;
+
+        let mut select = redis::cmd("SELECT");
+        select.arg(1);
+        let entry = entry_of(&client, &select);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let Err(error) = client.send_command_entered(entry, &mut select, None).await else {
+            panic!("a request was sent after its timeout had passed");
+        };
+        assert!(error.is_timeout(), "{error}");
+        assert_eq!(node.got("SELECT"), 0);
+        assert!(!client.shared.db_maybe_dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn the_timeout_of_a_request_that_did_not_enter_counts_from_its_turn() {
+        let node = FakeNode::start();
+        let mut client = node.client(100).await;
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        client.send_command(&mut set(), None).await.unwrap();
+        assert_eq!(node.got("SET"), 1);
+    }
+
+    /// Only the wait for the first turn counts for the timeout, not what the client does
+    /// for the request after it: the first request of a lazy client connects the client.
+    #[tokio::test]
+    async fn the_time_a_lazy_client_takes_to_connect_is_not_taken_from_the_timeout() {
+        let node = FakeNode::start_slowly(Duration::from_millis(300));
+        let mut client = node.client_that_connects(100, true).await;
+
+        let mut set = set();
+        let entry = entry_of(&client, &set);
+        client
+            .send_command_entered(entry, &mut set, None)
+            .await
+            .expect("the request had its whole timeout after the client connected");
+        assert_eq!(node.got("SET"), 1);
+    }
+
+    /// The timeout of a command that blocks is the time that the command gives the server,
+    /// which starts when the command reaches it, and a margin. The wait for the first turn
+    /// is not taken from it: the client would stop waiting while the server may still
+    /// answer.
+    #[tokio::test]
+    async fn the_wait_is_not_taken_from_the_timeout_of_a_command_that_blocks() {
+        let node = FakeNode::start();
+        let mut client = node.client(100).await;
+
+        // One second for the server, so the client waits for a second and a half.
+        let mut pop = redis::cmd("BLPOP");
+        pop.arg("list").arg(1);
+        let entry = entry_of(&client, &pop);
+        // Longer than the margin of half a second.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let value = client
+            .send_command_entered(entry, &mut pop, None)
+            .await
+            .expect("the node answered within the time it was given");
+        assert_eq!(value, Value::Nil);
     }
 }

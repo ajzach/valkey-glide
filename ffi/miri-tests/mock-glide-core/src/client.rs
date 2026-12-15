@@ -51,6 +51,10 @@ pub enum RequestKind<'a> {
 /// Stands for redis::RequestMark, which the mock engine does not have.
 pub struct RequestMark;
 
+/// Stands for glide_core::client::RequestEntry, the place of a request among the in-flight
+/// requests of the client. The mock client takes no in-flight slot, so it makes none.
+pub struct RequestEntry;
+
 #[derive(Clone)]
 pub struct Client {
     _push_sender: Option<tokio::sync::mpsc::UnboundedSender<PushInfo>>,
@@ -108,6 +112,22 @@ impl Client {
     pub fn send_command<'a>(
         &'a mut self,
         _cmd: &'a Cmd,
+        _routing: Option<RoutingInfo>,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        todo!()
+    }
+
+    /// Mock of the entry of a request: no request takes an in-flight slot here, so none
+    /// enters and every command goes through `send_command`, as before.
+    pub fn enter_request(&self, _cmd: &Cmd) -> RedisResult<Option<RequestEntry>> {
+        Ok(None)
+    }
+
+    /// Mock of the sending of a request that entered: none enters, so it is never called.
+    pub fn send_command_entered<'a>(
+        &'a mut self,
+        _entry: RequestEntry,
+        _cmd: &'a mut Cmd,
         _routing: Option<RoutingInfo>,
     ) -> redis::RedisFuture<'a, redis::Value> {
         todo!()
