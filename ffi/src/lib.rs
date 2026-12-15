@@ -2,6 +2,7 @@
 
 use glide_core::ConnectionRequest;
 use glide_core::client::Client as GlideClient;
+use glide_core::client::RequestKind;
 use glide_core::cluster_scan_container::get_cluster_scan_cursor;
 use glide_core::command_request::SimpleRoutes;
 use glide_core::command_request::{CacheMetricsType, Routes, SlotTypes};
@@ -2122,6 +2123,24 @@ struct CommandExecutionCore {
     client_type: ClientType,
 }
 
+/// Tells the client that a request is over once the task that made it ends, so that the
+/// client forgets the notice of a caller that gave the request up ([`abandon_request`]).
+///
+/// It is the first thing its task declares, so it is dropped last: after the callback of
+/// the request ran. A caller that gives the request up later than that sees that the
+/// callback already ran and forgets the request itself ([`forget_abandoned_request`]), so no
+/// notice is left behind either way. It also runs when the task is cancelled.
+struct ForgetRequestOnDrop {
+    core: Arc<CommandExecutionCore>,
+    request_id: usize,
+}
+
+impl Drop for ForgetRequestOnDrop {
+    fn drop(&mut self) {
+        self.core.client.forget_request(self.request_id as u64);
+    }
+}
+
 impl ClientAdapter {
     /// Executes a command and routes the result based on client type.
     ///
@@ -2158,8 +2177,13 @@ impl ClientAdapter {
                 let cid = self
                     .pipe_client_id
                     .load(std::sync::atomic::Ordering::Relaxed);
+                let forget_request = ForgetRequestOnDrop {
+                    core: self.core.clone(),
+                    request_id,
+                };
                 if cid != 0 && get_async_pipe().is_some() {
                     self.runtime.spawn(async move {
+                        let _forget_request = forget_request;
                         match request_future.await {
                             Ok(value) => {
                                 let buf: &[(*mut u8, usize)] =
@@ -2202,6 +2226,7 @@ impl ClientAdapter {
                     return std::ptr::null_mut();
                 }
                 self.runtime.spawn(async move {
+                    let _forget_request = forget_request;
                     let result = request_future.await;
                     let _ = Self::handle_result(
                         result,
@@ -4883,6 +4908,19 @@ fn apply_json_options(
 ///
 /// `client_adapter_ptr` is a pointer to a valid `GlideClient` returned in the `ConnectionResponse` from [`create_client`].
 ///
+/// If nothing else holds the client, it is dropped here with its runtime: its requests
+/// that are on their way are dropped where they wait, and their callbacks do not run. A
+/// binding answers their callers itself as it closes. If something else holds it, another
+/// thread that is inside an entry of the FFI for instance, or if this is called from
+/// inside a runtime, which is then shut down without waiting, those requests can go on
+/// for a moment after this, and their callbacks can still run.
+///
+/// So the client gives up every one of them first, as [`abandon_request`] does for one:
+/// when this returns, what was not written of them will not be sent, and a binding that
+/// answers their callers as it closes does not have a write take effect after that
+/// answer. As there, it only changes something for a client that runs its requests under
+/// marks.
+///
 /// With RDMA, this also revokes every region the client registered, as
 /// `rdma_close_regions` does, and only logs a region that fails to close. It
 /// does not free the regions: the caller still owns each one and frees it with
@@ -4909,6 +4947,12 @@ fn apply_json_options(
 pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
     assert!(!client_adapter_ptr.is_null());
 
+    // Before anything else of the close: the binding cannot tell this client that one
+    // request was given up any more, and it answers the callers of its requests itself.
+    // SAFETY: the caller's reference is still held until the decrement below.
+    let closing = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
+    closing.core.client.abandon_every_request();
+
     // Clean up scope pool and registry for this client (if any)
     #[cfg(feature = "pool-support")]
     {
@@ -4933,6 +4977,58 @@ pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
 
     // This will bring the strong count down to 0 once all client requests are done.
     unsafe { Arc::decrement_strong_count(client_adapter_ptr as *const ClientAdapter) };
+}
+
+/// Tells the client that the caller of the request `request_id` stopped waiting for its
+/// reply, for instance because its deadline passed. A binding calls it before it returns to
+/// that caller.
+///
+/// When it returns, what was not written of the request will not be sent, so the request
+/// cannot take effect after what its caller does next. What was already written stays
+/// ahead, on its connection, of whatever is sent later. It waits for the writes that are
+/// under way at that moment, which do not wait for anything themselves.
+///
+/// Only a request that the client runs under a mark can be given up: a request of a cluster
+/// client whose callers await each reply, unless it only reads keys. For any other request
+/// this changes nothing.
+///
+/// The notice is kept until the task of the request ends. If the callback of the request
+/// already ran when the binding finds out that its caller left, the binding calls
+/// [`forget_abandoned_request`], because that task will not do it any more. So a binding
+/// gives the request up first and only then finds out whether its callback ran.
+///
+/// # Safety
+///
+/// * `client_adapter_ptr` must be obtained from the `ConnectionResponse` returned from
+///   [`create_client`], and [`close_client`] must not have been called with it, nor be
+///   called while this runs.
+/// * `request_id` must be the id that the request was made with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn abandon_request(client_adapter_ptr: *const c_void, request_id: usize) {
+    assert!(!client_adapter_ptr.is_null());
+    // SAFETY: the caller holds its reference to the client until this returns.
+    let client_adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
+    client_adapter
+        .core
+        .client
+        .abandon_request(request_id as u64);
+}
+
+/// Takes back the notice of [`abandon_request`] for a request whose callback had already
+/// run when the notice was given, so that it does not stay in the client for ever.
+///
+/// # Safety
+///
+/// The same as for [`abandon_request`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forget_abandoned_request(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+) {
+    assert!(!client_adapter_ptr.is_null());
+    // SAFETY: the caller holds its reference to the client until this returns.
+    let client_adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
+    client_adapter.core.client.forget_request(request_id as u64);
 }
 
 /// Deallocates a `ConnectionResponse`.
@@ -6018,9 +6114,12 @@ unsafe fn execute_command(
         .as_ref()
         .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
 
+    // The mark under which the request runs, if its caller can give it up: the client
+    // decides, from its configuration and from the command.
+    let request_mark = client.request_mark(request_id as u64, RequestKind::Command(&cmd));
     client_adapter.execute_request_with_buffer(
         request_id,
-        async move {
+        GlideClient::as_request(request_mark, async move {
             #[cfg(feature = "pool-support")]
             let _unmark_guard = unmark_guard;
             // No pool support — blocking flag guard not needed (blocking_flag is always None).
@@ -6035,7 +6134,7 @@ unsafe fn execute_command(
                 glide_core::pool::refresh_client_activity(pool_id, client_id);
             }
             result
-        },
+        }),
         response_buffer,
     )
 }
@@ -6846,7 +6945,9 @@ pub unsafe extern "C-unwind" fn invoke_script(
     #[cfg(feature = "pool-support")]
     let unmark_guard = UnmarkOnDrop(script_blocking_arc.clone());
 
-    client_adapter.execute_request(request_id, async move {
+    // A script runs under the mark of its request: all of its steps, the load included.
+    let request_mark = client.request_mark(request_id as u64, RequestKind::Script);
+    let request = async move {
         #[cfg(feature = "pool-support")]
         let _unmark_guard = unmark_guard;
 
@@ -6868,7 +6969,8 @@ pub unsafe extern "C-unwind" fn invoke_script(
         let _ = script_blocking_arc;
 
         result
-    })
+    };
+    client_adapter.execute_request(request_id, GlideClient::as_request(request_mark, request))
 }
 
 #[repr(C)]
@@ -7065,7 +7167,9 @@ pub unsafe extern "C" fn batch(
     #[cfg(feature = "pool-support")]
     let unmark_guard = UnmarkOnDrop(batch_blocking_arc.clone());
 
-    client_adapter.execute_request(callback_index, async move {
+    // The mark under which the batch runs, unless it only reads keys.
+    let request_mark = client.request_mark(callback_index as u64, RequestKind::Batch(&pipeline));
+    let request = async move {
         #[cfg(feature = "pool-support")]
         let _unmark_guard = unmark_guard;
 
@@ -7103,7 +7207,11 @@ pub unsafe extern "C" fn batch(
             raise_on_error,
         )?;
         Ok(decompressed)
-    })
+    };
+    client_adapter.execute_request(
+        callback_index,
+        GlideClient::as_request(request_mark, request),
+    )
 }
 
 /// Convert a route's raw C string to a rust string; `field` names it in the error.
@@ -9391,6 +9499,892 @@ mod tests_push_notification_safety {
             process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
+    }
+}
+// Not under Miri, whose mock client connects nowhere, and in a debug build only, which
+// is the one that counts the requests that reach the client in no scope.
+#[cfg(all(test, debug_assertions, not(miri)))]
+mod tests_abandon_notice {
+    //! The notice of a caller that gives a request up, through the entries of the FFI, against
+    //! a node that only this test listens on: a real client, real connections, no server.
+
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A node that owns every slot. It answers the handshake of a client and `CLUSTER
+    /// SLOTS`, a nil to each key of a `GET` or an `MGET` and `OK` to the rest, and keeps
+    /// what it got.
+    struct FakeNode {
+        port: u16,
+        got: Arc<Mutex<Vec<String>>>,
+        /// While set, the node reads nothing of a connection that it takes, so it answers
+        /// nothing: a client that connects to it waits.
+        holds: Arc<AtomicBool>,
+    }
+
+    impl FakeNode {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let holds = Arc::new(AtomicBool::new(false));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let received = got.clone();
+            let held = holds.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let received = received.clone();
+                    let slots = slots.clone();
+                    let held = held.clone();
+                    std::thread::spawn(move || {
+                        while held.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                received.lock().unwrap().push(words.join(" "));
+                                let reply = match words[0].to_ascii_uppercase().as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "CLUSTER" => slots.clone(),
+                                    "GET" => "$-1\r\n".to_string(),
+                                    "MGET" => {
+                                        format!("*{}\r\n", words.len() - 1)
+                                            + &"$-1\r\n".repeat(words.len() - 1)
+                                    }
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, got, holds }
+        }
+
+        /// How many times the node got a command that starts with `command`.
+        fn got(&self, command: &str) -> usize {
+            self.got
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|got| got.starts_with(command))
+                .count()
+        }
+
+        /// A client of the node as the Go client creates it: asynchronous, with callbacks,
+        /// and with the promise that its callers await each reply. It connects now, or with
+        /// `lazy` when its first request comes.
+        fn client(&self, lazy: bool) -> *const c_void {
+            let mut request = connection_request::ConnectionRequest::new();
+            request.cluster_mode_enabled = true;
+            request.caller_awaits_each_reply = Some(true);
+            request.lazy_connect = lazy;
+            request.request_timeout = 5_000;
+            request.protocol = connection_request::ProtocolVersion::RESP2.into();
+            let mut address = connection_request::NodeAddress::new();
+            address.host = "127.0.0.1".into();
+            address.port = self.port.into();
+            request.addresses.push(address);
+            let bytes = request.write_to_bytes().unwrap();
+            let client_type = ClientType::AsyncClient {
+                success_callback: succeeded,
+                failure_callback: failed,
+                allow_stack_response: false,
+            };
+            create_client_internal(&bytes, client_type, None, None, None, 0, 0)
+                .unwrap_or_else(|error| panic!("no client of the fake node: {}", error.message))
+                .cast()
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    /// How each request ended, by its id: with a reply, or with the text of its error. The
+    /// tests of this module run at the same time, so each one uses ids of its own.
+    static OUTCOMES: Mutex<Vec<(usize, Result<(), String>)>> = Mutex::new(Vec::new());
+
+    /// A part of a request, by the id of the request: a copy of its mark, taken while the
+    /// request ran, as what a connection still holds of the request has.
+    static PARTS: Mutex<Vec<(usize, redis::RequestMark)>> = Mutex::new(Vec::new());
+
+    /// Whether the part of a request in [`PARTS`] could still be written when the callback
+    /// of the request ran, by the id of the request.
+    static WRITABLE_AT_THE_CALLBACK: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+    /// Called by the callbacks, which is where a caller learns how its request ended.
+    fn note_whether_a_part_can_still_be_written(id: usize) {
+        let mut parts = PARTS.lock().unwrap();
+        if let Some(at) = parts.iter().position(|(of, _)| *of == id) {
+            let (_, part) = parts.remove(at);
+            let writable = part.write_unless_abandoned(|| ()).is_some();
+            WRITABLE_AT_THE_CALLBACK
+                .lock()
+                .unwrap()
+                .push((id, writable));
+        }
+    }
+
+    unsafe extern "C-unwind" fn succeeded(id: usize, response: *const CommandResponse) {
+        note_whether_a_part_can_still_be_written(id);
+        unsafe { free_command_response(response.cast_mut()) };
+        OUTCOMES.lock().unwrap().push((id, Ok(())));
+    }
+
+    unsafe extern "C-unwind" fn failed(id: usize, message: *const c_char, _: RequestErrorType) {
+        note_whether_a_part_can_still_be_written(id);
+        let message = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
+        OUTCOMES.lock().unwrap().push((id, Err(message)));
+    }
+
+    /// Waits for the callback of the request `id` and returns how the request ended.
+    fn outcome(id: usize) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut outcomes = OUTCOMES.lock().unwrap();
+            if let Some(at) = outcomes.iter().position(|(of, _)| *of == id) {
+                return outcomes.remove(at).1;
+            }
+            drop(outcomes);
+            assert!(Instant::now() < deadline, "no callback for request {id}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn was_given_up(outcome: &Result<(), String>) -> bool {
+        matches!(outcome, Err(message) if message.contains(redis::ABANDONED_REQUEST_ERROR))
+    }
+
+    /// Sends one command through [`command`], the entry of a single command.
+    fn send(client: *const c_void, id: usize, request_type: RequestType, args: &[&[u8]]) {
+        let pointers: Vec<usize> = args.iter().map(|arg| arg.as_ptr() as usize).collect();
+        let lengths: Vec<c_ulong> = args.iter().map(|arg| arg.len() as c_ulong).collect();
+        let result = unsafe {
+            command(
+                client,
+                id,
+                request_type,
+                args.len() as c_ulong,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(
+            result.is_null(),
+            "an asynchronous client answers by callback"
+        );
+    }
+
+    fn send_set(client: *const c_void, id: usize) {
+        send(client, id, RequestType::Set, &[b"key", b"value"]);
+    }
+
+    /// An entry of the FFI that sends one command, called with what all of them take: the
+    /// client, the id of the request, the command and its arguments. No route, no buffer
+    /// for the reply and no span.
+    type CommandEntry = fn(
+        *const c_void,
+        usize,
+        RequestType,
+        c_ulong,
+        *const usize,
+        *const c_ulong,
+    ) -> *mut CommandResult;
+
+    /// Every entry of the FFI that sends one command, by its name. Each of them has to run
+    /// its request under the mark of the request, so the tests of the mark and of the notice
+    /// go through all of them: one that reached the client by a path of its own would fail
+    /// them. An entry that is added gets its row here.
+    const COMMAND_ENTRIES: &[(&str, CommandEntry)] = &[
+        (
+            "command",
+            |client, id, request_type, count, args, lengths| unsafe {
+                command(
+                    client,
+                    id,
+                    request_type,
+                    count,
+                    args,
+                    lengths,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            },
+        ),
+        (
+            "command_with_buffer",
+            |client, id, request_type, count, args, lengths| unsafe {
+                command_with_buffer(
+                    client,
+                    id,
+                    request_type,
+                    count,
+                    args,
+                    lengths,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                )
+            },
+        ),
+        (
+            "command_with_buffers",
+            |client, id, request_type, count, args, lengths| unsafe {
+                command_with_buffers(
+                    client,
+                    id,
+                    request_type,
+                    count,
+                    args,
+                    lengths,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            },
+        ),
+        (
+            "command_with_partial_results",
+            |client, id, request_type, count, args, lengths| unsafe {
+                command_with_partial_results(
+                    client,
+                    id,
+                    request_type,
+                    count,
+                    args,
+                    lengths,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            },
+        ),
+        (
+            "command_with_route_info",
+            |client, id, request_type, count, args, lengths| unsafe {
+                command_with_route_info(
+                    client,
+                    id,
+                    request_type,
+                    count,
+                    args,
+                    lengths,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                )
+            },
+        ),
+    ];
+
+    /// Sends one command through an entry of [`COMMAND_ENTRIES`].
+    fn send_through(
+        entry: CommandEntry,
+        client: *const c_void,
+        id: usize,
+        request_type: RequestType,
+        args: &[&[u8]],
+    ) {
+        let pointers: Vec<usize> = args.iter().map(|arg| arg.as_ptr() as usize).collect();
+        let lengths: Vec<c_ulong> = args.iter().map(|arg| arg.len() as c_ulong).collect();
+        let result = entry(
+            client,
+            id,
+            request_type,
+            args.len() as c_ulong,
+            pointers.as_ptr(),
+            lengths.as_ptr(),
+        );
+        assert!(
+            result.is_null(),
+            "an asynchronous client answers by callback"
+        );
+    }
+
+    fn send_set_through(entry: CommandEntry, client: *const c_void, id: usize) {
+        send_through(entry, client, id, RequestType::Set, &[b"key", b"value"]);
+    }
+
+    /// Sends a batch of a `SET` and a `GET` through [`batch`], not atomic.
+    fn send_batch(client: *const c_void, id: usize) {
+        fn info(request_type: RequestType, args: &[*const u8], lengths: &[usize]) -> CmdInfo {
+            CmdInfo {
+                request_type,
+                args: args.as_ptr(),
+                arg_count: args.len(),
+                args_len: lengths.as_ptr(),
+                route_info: std::ptr::null(),
+            }
+        }
+        let set_args = [b"batch-key".as_ptr(), b"value".as_ptr()];
+        let set_lengths = [b"batch-key".len(), b"value".len()];
+        let get_args = [b"batch-key".as_ptr()];
+        let get_lengths = [b"batch-key".len()];
+        let set = info(RequestType::Set, &set_args, &set_lengths);
+        let get = info(RequestType::Get, &get_args, &get_lengths);
+        let commands = [&set as *const CmdInfo, &get as *const CmdInfo];
+        let batch_info = BatchInfo {
+            cmd_count: commands.len(),
+            cmds: commands.as_ptr(),
+            is_atomic: false,
+        };
+        let result = unsafe { batch(client, id, &batch_info, true, std::ptr::null(), 0) };
+        assert!(
+            result.is_null(),
+            "an asynchronous client answers by callback"
+        );
+    }
+
+    /// Sends a script through [`invoke_script`].
+    fn send_script(client: *const c_void, id: usize) {
+        let code = b"return redis.call('SET', KEYS[1], ARGV[1])";
+        let hash_buffer = unsafe { store_script(code.as_ptr(), code.len()) };
+        let hash = unsafe {
+            let buffer = &*hash_buffer;
+            std::ffi::CString::new(std::slice::from_raw_parts(buffer.ptr, buffer.len)).unwrap()
+        };
+        unsafe { free_script_hash_buffer(hash_buffer) };
+        // The entry of a script reads the hash, the keys and the arguments from its task,
+        // after it returned: they have to stay where they are until the callback.
+        let hash = Box::leak(hash.into_boxed_c_str());
+        let keys = [b"script-key".as_slice()];
+        let args = [b"value".as_slice()];
+        let key_pointers = keys.map(|key| key.as_ptr() as usize);
+        let key_lengths = keys.map(|key| key.len() as c_ulong);
+        let arg_pointers = args.map(|arg| arg.as_ptr() as usize);
+        let arg_lengths = args.map(|arg| arg.len() as c_ulong);
+        let result = unsafe {
+            invoke_script(
+                client,
+                id,
+                hash.as_ptr(),
+                1,
+                key_pointers.as_ptr(),
+                key_lengths.as_ptr(),
+                1,
+                arg_pointers.as_ptr(),
+                arg_lengths.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(
+            result.is_null(),
+            "an asynchronous client answers by callback"
+        );
+    }
+
+    /// How many requests that may have an effect reached the cluster client of `client`
+    /// in no scope: the ones that a path of the FFI sent without the mark of their request.
+    fn requests_in_no_scope(client: *const c_void) -> u64 {
+        let adapter = unsafe { &*(client as *const ClientAdapter) };
+        adapter
+            .runtime
+            .block_on(adapter.core.client.requests_in_no_scope())
+    }
+
+    /// The table has every entry of the FFI that sends one command: the ones that this file
+    /// declares, read from its own text. An entry that is added to the FFI and not to the
+    /// table fails here, so it cannot stay out of the tests of the mark without anybody
+    /// noticing.
+    #[test]
+    fn the_table_has_every_entry_that_sends_one_command() {
+        let mut declared: Vec<&str> = include_str!("lib.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub unsafe extern \"C-unwind\" fn "))
+            .filter_map(|rest| rest.split('(').next())
+            .filter(|name| name.starts_with("command"))
+            .collect();
+        declared.sort_unstable();
+        let mut listed: Vec<&str> = COMMAND_ENTRIES.iter().map(|(name, _)| *name).collect();
+        listed.sort_unstable();
+        assert_eq!(declared, listed);
+    }
+
+    #[test]
+    fn every_entry_sends_what_may_have_an_effect_under_the_mark_of_its_request() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        // A write through every entry that sends one command.
+        for (at, (name, entry)) in COMMAND_ENTRIES.iter().enumerate() {
+            send_set_through(*entry, client, 1_010 + at);
+            assert_eq!(outcome(1_010 + at), Ok(()), "{name}");
+        }
+        send(client, 1_002, RequestType::Publish, &[b"channel", b"news"]);
+        send_batch(client, 1_003);
+        send_script(client, 1_004);
+        // A read of keys of two slots goes straight from the task of its caller.
+        send(client, 1_005, RequestType::MGet, &[b"key", b"other"]);
+        for id in 1_002..=1_005 {
+            assert_eq!(outcome(id), Ok(()), "request {id}");
+        }
+
+        assert_eq!(
+            node.got("SET"),
+            COMMAND_ENTRIES.len() + 1,
+            "one for each entry of a command, and the batch"
+        );
+        assert_eq!(node.got("PUBLISH"), 1);
+        assert_eq!(node.got("EVALSHA"), 1);
+        assert_eq!(node.got("MGET"), 2, "one for each slot");
+        assert_eq!(requests_in_no_scope(client), 0);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_request_given_up_before_it_is_sent_is_not_sent_and_is_forgotten_when_it_ends() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        // The caller of each request leaves before the task of the request sends anything.
+        for (at, (name, entry)) in COMMAND_ENTRIES.iter().enumerate() {
+            unsafe { abandon_request(client, 2_010 + at) };
+            send_set_through(*entry, client, 2_010 + at);
+            assert!(was_given_up(&outcome(2_010 + at)), "{name}");
+        }
+        unsafe { abandon_request(client, 2_002) };
+        send_batch(client, 2_002);
+        unsafe { abandon_request(client, 2_003) };
+        send_script(client, 2_003);
+        for id in 2_002..=2_003 {
+            assert!(was_given_up(&outcome(id)), "request {id}");
+        }
+        assert_eq!(node.got("SET"), 0);
+        assert_eq!(
+            node.got("GET"),
+            0,
+            "nothing of the batch, its read included"
+        );
+        assert_eq!(node.got("EVALSHA"), 0);
+
+        // The task of each request forgot it when it ended, so the notice is not left
+        // behind: a request that is made with the same id later is sent.
+        for (at, (name, entry)) in COMMAND_ENTRIES.iter().enumerate() {
+            send_set_through(*entry, client, 2_010 + at);
+            assert_eq!(outcome(2_010 + at), Ok(()), "{name}");
+        }
+        assert_eq!(node.got("SET"), COMMAND_ENTRIES.len());
+        assert_eq!(requests_in_no_scope(client), 0);
+        unsafe { close_client(client) };
+    }
+
+    /// A caller learns how its request ended in the callback, and may send its next request
+    /// from there. The request is over by then: a part of it that a connection still held
+    /// is not written any more, whether the request failed or gave a result. A binding that
+    /// told its caller before the request was over would let such a part go out after what
+    /// the caller sends next.
+    #[test]
+    fn a_request_is_over_when_its_callback_runs() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+        let adapter = unsafe { &*(client as *const ClientAdapter) };
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+
+        // Ids that no other test of the module uses: the tests run at the same time and
+        // find their outcomes, and here their parts, by the id of the request alone.
+        for (id, gives_a_result) in [(10_001_usize, false), (10_002, true)] {
+            let mark = adapter
+                .core
+                .client
+                .request_mark(id as u64, RequestKind::Command(&set));
+            assert!(mark.is_some(), "the client runs a write under a mark");
+            // A request of the test itself, run as the entries of the FFI run theirs.
+            let request = GlideClient::as_request(mark, async move {
+                let part = redis::RequestMark::of_this_task().expect("it runs under its mark");
+                assert!(part.write_unless_abandoned(|| ()).is_some());
+                PARTS.lock().unwrap().push((id, part));
+                if gives_a_result {
+                    Ok(redis::Value::Okay)
+                } else {
+                    Err(redis::RedisError::from((
+                        redis::ErrorKind::ClientError,
+                        "the request of the test fails",
+                    )))
+                }
+            });
+            let result = adapter.execute_request(id, request);
+            assert!(
+                result.is_null(),
+                "an asynchronous client answers by callback"
+            );
+
+            assert_eq!(outcome(id).is_ok(), gives_a_result);
+            let mut noted = WRITABLE_AT_THE_CALLBACK.lock().unwrap();
+            let at = noted
+                .iter()
+                .position(|(of, _)| *of == id)
+                .expect("the callback found the part of its request");
+            let (_, writable) = noted.remove(at);
+            assert!(
+                !writable,
+                "request {id}: its part could still be written when its callback ran"
+            );
+        }
+        unsafe { close_client(client) };
+    }
+
+    /// Gives up the ids on both sides of `id`, which are the requests of nobody.
+    fn give_up_the_ids_next_to(client: *const c_void, id: usize) {
+        unsafe { abandon_request(client, id - 1) };
+        unsafe { abandon_request(client, id + 1) };
+    }
+
+    #[test]
+    fn a_command_is_given_up_only_by_its_own_id() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        for (at, (name, entry)) in COMMAND_ENTRIES.iter().enumerate() {
+            let id = 7_002 + 10 * at;
+            give_up_the_ids_next_to(client, id);
+            send_set_through(*entry, client, id);
+            assert_eq!(outcome(id), Ok(()), "{name}");
+        }
+        assert_eq!(node.got("SET"), COMMAND_ENTRIES.len());
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_batch_is_given_up_only_by_its_own_id() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        give_up_the_ids_next_to(client, 8_002);
+        send_batch(client, 8_002);
+        assert_eq!(outcome(8_002), Ok(()));
+        assert_eq!(node.got("SET"), 1);
+        assert_eq!(node.got("GET"), 1);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_script_is_given_up_only_by_its_own_id() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        give_up_the_ids_next_to(client, 9_002);
+        send_script(client, 9_002);
+        assert_eq!(outcome(9_002), Ok(()));
+        assert_eq!(node.got("EVALSHA"), 1);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_read_of_keys_is_sent_even_if_its_caller_gave_it_up() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        unsafe { abandon_request(client, 3_001) };
+        send(client, 3_001, RequestType::Get, &[b"key"]);
+        assert_eq!(outcome(3_001), Ok(()));
+        assert_eq!(node.got("GET"), 1);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_notice_that_comes_after_the_callback_stays_until_the_binding_takes_it_back() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+
+        // The reply of the request arrives, and only then its caller is found to have left.
+        send_set(client, 4_001);
+        assert_eq!(outcome(4_001), Ok(()));
+        unsafe { abandon_request(client, 4_001) };
+        // Nobody forgets it any more: the task of the request is over. While the notice
+        // stays, a request with that id is not sent.
+        send_set(client, 4_001);
+        assert!(was_given_up(&outcome(4_001)));
+        assert_eq!(node.got("SET"), 1);
+
+        // So the binding, which saw that the callback had run, takes the notice back.
+        unsafe { abandon_request(client, 4_001) };
+        unsafe { forget_abandoned_request(client, 4_001) };
+        send_set(client, 4_001);
+        assert_eq!(outcome(4_001), Ok(()));
+        assert_eq!(node.got("SET"), 2);
+        unsafe { close_client(client) };
+    }
+
+    #[test]
+    fn a_request_given_up_while_a_lazy_client_has_not_connected_is_not_sent() {
+        let node = FakeNode::start();
+        let client = node.client(true);
+
+        // The client connects inside this request, whose caller already left.
+        unsafe { abandon_request(client, 5_001) };
+        send_set(client, 5_001);
+        assert!(was_given_up(&outcome(5_001)));
+        assert_eq!(node.got("SET"), 0);
+
+        // The client did connect, and what its caller does next is sent.
+        send(client, 5_002, RequestType::MGet, &[b"key", b"other"]);
+        send_set(client, 5_003);
+        assert_eq!(outcome(5_002), Ok(()));
+        assert_eq!(outcome(5_003), Ok(()));
+        assert_eq!(node.got("SET"), 1);
+        assert_eq!(requests_in_no_scope(client), 0);
+        unsafe { close_client(client) };
+    }
+
+    /// A client is closed with a write on its way that was not sent: the client connects
+    /// inside that write, and the node has not answered it. A binding answers the caller
+    /// of such a write as it closes, so the write must not go out after that. Nothing else
+    /// holds the client here, as when a binding closes it, so the client is dropped with
+    /// its runtime and the task of the write with them: no callback, and nothing is sent
+    /// once the node answers.
+    ///
+    /// First the same write of a client that stays open, so that the nothing means
+    /// something: that one is sent once the node answers, and the closed client is then
+    /// given ten times what that took.
+    #[test]
+    fn a_write_that_was_not_sent_when_its_client_is_closed_is_not_sent_after() {
+        let node = FakeNode::start();
+        let open = node.client(true);
+        node.holds.store(true, Ordering::SeqCst);
+        send_set(open, 12_003);
+        let released = Instant::now();
+        node.holds.store(false, Ordering::SeqCst);
+        assert_eq!(outcome(12_003), Ok(()));
+        let took = released.elapsed();
+        assert_eq!(node.got("SET"), 1);
+        unsafe { close_client(open) };
+
+        let node = FakeNode::start();
+        let client = node.client(true);
+        node.holds.store(true, Ordering::SeqCst);
+
+        send_set(client, 12_001);
+        unsafe { close_client(client) };
+        node.holds.store(false, Ordering::SeqCst);
+
+        // The node answers now whatever reached it; a write that went out would be there.
+        std::thread::sleep(took * 10 + Duration::from_millis(500));
+        assert_eq!(node.got("SET"), 0);
+    }
+
+    /// The same close with the client held through it, as another thread that is inside an
+    /// entry of the FFI holds it: the task of the write goes on after the close. The close
+    /// gave the write up, so it is not sent once the node answers, and its callback says
+    /// that it was not sent.
+    #[test]
+    fn a_write_that_was_not_sent_when_a_held_client_is_closed_is_not_sent_after() {
+        let node = FakeNode::start();
+        let client = node.client(true);
+        node.holds.store(true, Ordering::SeqCst);
+
+        send_set(client, 12_002);
+        let held = unsafe {
+            Arc::increment_strong_count(client as *const ClientAdapter);
+            Arc::from_raw(client as *const ClientAdapter)
+        };
+        unsafe { close_client(client) };
+        node.holds.store(false, Ordering::SeqCst);
+
+        // The task of the write goes on after the close, and the node answers it now.
+        assert!(was_given_up(&outcome(12_002)));
+        assert_eq!(node.got("SET"), 0);
+        drop(held);
+    }
+
+    #[test]
+    fn a_client_that_makes_no_promise_sends_a_request_that_its_caller_gave_up() {
+        let node = FakeNode::start();
+        // A cluster client as before the notice: its requests run under no mark.
+        let mut request = connection_request::ConnectionRequest::new();
+        request.cluster_mode_enabled = true;
+        request.request_timeout = 5_000;
+        request.protocol = connection_request::ProtocolVersion::RESP2.into();
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = node.port.into();
+        request.addresses.push(address);
+        let client_type = ClientType::AsyncClient {
+            success_callback: succeeded,
+            failure_callback: failed,
+            allow_stack_response: false,
+        };
+        let bytes = request.write_to_bytes().unwrap();
+        let client: *const c_void =
+            create_client_internal(&bytes, client_type, None, None, None, 0, 0)
+                .unwrap_or_else(|error| panic!("no client of the fake node: {}", error.message))
+                .cast();
+
+        unsafe { abandon_request(client, 6_001) };
+        send_set(client, 6_001);
+        assert_eq!(outcome(6_001), Ok(()));
+        assert_eq!(node.got("SET"), 1);
+        unsafe { close_client(client) };
+    }
+
+    /// The route to every primary, as the bytes that a binding passes to an entry.
+    fn to_every_primary() -> Vec<u8> {
+        let mut routes = Routes::new();
+        routes.set_simple_routes(SimpleRoutes::AllPrimaries);
+        routes.write_to_bytes().unwrap()
+    }
+
+    /// A buffer for a reply that stays where it is: an entry writes to it from the task of
+    /// the request, after the entry returned.
+    fn buffer_for_a_reply() -> &'static mut [u8] {
+        Box::leak(Box::new([0u8; 16]))
+    }
+
+    /// A write to every primary through each entry of a command that takes a route, and
+    /// with room for the reply through each one that takes buffers. With partial results
+    /// the client collects the replies of the nodes until a deadline of its own, which is
+    /// another path inside it than that of a plain command. Whatever the entry and the
+    /// path, the write is sent under the mark of its request.
+    #[test]
+    fn a_write_to_every_primary_is_sent_under_the_mark_of_its_request() {
+        let node = FakeNode::start();
+        let client = node.client(false);
+        let route = to_every_primary();
+        let args: [&[u8]; 2] = [b"key", b"value"];
+        let pointers = args.map(|arg| arg.as_ptr() as usize);
+        let lengths = args.map(|arg| arg.len() as c_ulong);
+        let sent = |result: *mut CommandResult, id: usize, entry: &str| {
+            assert!(
+                result.is_null(),
+                "an asynchronous client answers by callback"
+            );
+            assert_eq!(outcome(id), Ok(()), "{entry}");
+        };
+
+        let result = unsafe {
+            command_with_partial_results(
+                client,
+                11_001,
+                RequestType::Set,
+                2,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                route.as_ptr(),
+                route.len(),
+                0,
+            )
+        };
+        sent(result, 11_001, "command_with_partial_results");
+
+        let buffer = buffer_for_a_reply();
+        let result = unsafe {
+            command_with_buffer(
+                client,
+                11_002,
+                RequestType::Set,
+                2,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                route.as_ptr(),
+                route.len(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                0,
+            )
+        };
+        sent(result, 11_002, "command_with_buffer");
+
+        let buffers = [buffer_for_a_reply(), buffer_for_a_reply()];
+        let buffer_lengths = buffers.each_ref().map(|buffer| buffer.len());
+        let buffer_pointers = buffers.map(|buffer| buffer.as_mut_ptr());
+        let result = unsafe {
+            command_with_buffers(
+                client,
+                11_003,
+                RequestType::Set,
+                2,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                route.as_ptr(),
+                route.len(),
+                buffer_pointers.as_ptr(),
+                buffer_lengths.as_ptr(),
+                buffer_pointers.len(),
+                0,
+            )
+        };
+        sent(result, 11_003, "command_with_buffers");
+
+        // This entry takes its route as a structure, not as bytes.
+        let route_info = RouteInfo {
+            route_type: RouteType::AllPrimaries,
+            slot_id: 0,
+            slot_key: std::ptr::null(),
+            slot_type: SlotType::Primary,
+            hostname: std::ptr::null(),
+            port: 0,
+        };
+        let buffer = buffer_for_a_reply();
+        let result = unsafe {
+            command_with_route_info(
+                client,
+                11_004,
+                RequestType::Set,
+                2,
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                &route_info,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                0,
+            )
+        };
+        sent(result, 11_004, "command_with_route_info");
+
+        assert_eq!(node.got("SET"), 4, "one for each entry");
+        assert_eq!(requests_in_no_scope(client), 0);
+        unsafe { close_client(client) };
     }
 }
 

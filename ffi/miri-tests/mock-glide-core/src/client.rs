@@ -41,6 +41,16 @@ impl fmt::Display for ConnectionError {
     }
 }
 
+/// Mirrors glide_core::client::RequestKind.
+pub enum RequestKind<'a> {
+    Command(&'a Cmd),
+    Batch(&'a Pipeline),
+    Script,
+}
+
+/// Stands for redis::RequestMark, which the mock engine does not have.
+pub struct RequestMark;
+
 #[derive(Clone)]
 pub struct Client {
     _push_sender: Option<tokio::sync::mpsc::UnboundedSender<PushInfo>>,
@@ -118,6 +128,22 @@ impl Client {
     pub fn is_lazy(&self) -> bool {
         false
     }
+
+    /// Mock of the notice of a caller that gives a request up: no request runs under a
+    /// mark, so there is nothing to give up or to forget.
+    pub fn request_mark(&self, _id: u64, _kind: RequestKind<'_>) -> Option<RequestMark> {
+        None
+    }
+
+    pub fn as_request<F: std::future::Future>(_mark: Option<RequestMark>, request: F) -> F {
+        request
+    }
+
+    pub fn abandon_request(&self, _id: u64) {}
+
+    pub fn abandon_every_request(&self) {}
+
+    pub fn forget_request(&self, _id: u64) {}
 
     /// Mock compression_manager method for Miri tests
     pub fn compression_manager(
