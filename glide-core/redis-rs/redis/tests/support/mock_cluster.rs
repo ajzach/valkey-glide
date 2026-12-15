@@ -401,6 +401,11 @@ pub fn handler_connection_id() -> Option<usize> {
 #[cfg(feature = "cluster-async")]
 impl aio::ConnectionLike for MockConnection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> RedisFuture<'a, Value> {
+        // As `MultiplexedConnection` does where it writes: what is sent for a request that
+        // its caller gave up is not written, and is answered with the rejection.
+        if redis::RequestMark::of_this_task().is_some_and(|mark| mark.is_abandoned()) {
+            return Box::pin(future::ready(Err(redis::RequestMark::rejection())));
+        }
         let previous = HANDLER_CONNECTION_ID.with(|id| id.replace(Some(self.id)));
         let packed = cmd.get_packed_command();
         // A command sent after `ASKING` in the same write: the handler answers `ASKING`, and
@@ -440,6 +445,11 @@ impl aio::ConnectionLike for MockConnection {
         // Answers each command from `offset` through the handler. `MULTI`, `EXEC` and
         // `ASKING` are not modelled: for an atomic pipeline `offset` is `len + 1`, so this
         // answers nothing and returns an empty result.
+        // As `MultiplexedConnection` does where it writes: what is sent for a request that
+        // its caller gave up is not written, and is answered with the rejection.
+        if redis::RequestMark::of_this_task().is_some_and(|mark| mark.is_abandoned()) {
+            return Box::pin(future::ready(Err(redis::RequestMark::rejection())));
+        }
         let mut results = Vec::new();
         for (position, cmd) in pipeline.cmd_iter().skip(offset).take(count).enumerate() {
             let packed_cmd = cmd.get_packed_command();

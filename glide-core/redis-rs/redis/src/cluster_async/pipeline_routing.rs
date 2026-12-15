@@ -495,6 +495,8 @@ where
         pending_requests.push(PendingRequest {
             retry,
             first_attempt_failure: None,
+            // A sub-pipeline is part of the request that its pipeline is part of.
+            mark: crate::RequestMark::of_this_task(),
             sender,
             info: RequestInfo {
                 cmd: CmdArg::Pipeline {

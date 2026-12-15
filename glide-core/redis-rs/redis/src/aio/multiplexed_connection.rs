@@ -1413,6 +1413,26 @@ impl MultiplexedConnection {
         MultiplexedConnectionBuilder::new(pipeline)
     }
 
+    /// A connection over `sink_stream` instead of a socket, and the future that writes to
+    /// it and reads from it. For the tests of other modules that need a real connection.
+    #[cfg(test)]
+    pub(crate) async fn over_sink_for_tests<T>(
+        sink_stream: T,
+        response_timeout: Duration,
+    ) -> (MultiplexedConnection, impl Future<Output = ()>)
+    where
+        T: Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = RedisResult<Value>>,
+        T: Send + 'static,
+    {
+        let (pipeline, writer) = Pipeline::new(sink_stream, None, None);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(response_timeout)
+            .build()
+            .await
+            .expect("a connection over a sink needs no handshake");
+        (connection, writer)
+    }
+
     /// Update the node address used for PubSub tracking.
     /// This updates both the Pipeline's shared PushManager and the local copy.
     pub fn update_push_manager_node_address(&mut self, address: String) {

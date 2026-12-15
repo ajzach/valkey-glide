@@ -1201,6 +1201,283 @@ fn is_graph_write(cmd: &[u8]) -> bool {
     )
 }
 
+macro_rules! commands_that_only_read_keys {
+    ($($name:literal),* $(,)?) => {
+        /// Whether the command named `cmd` only reads keys: it changes nothing on the server
+        /// or on its connection, so nothing is lost if its caller gives it up and it goes
+        /// out anyway. `cmd` is the name in upper case, with its subcommand if it has one,
+        /// as `Routable::command` gives it.
+        ///
+        /// Every command here is one that [`is_readonly_cmd`] accepts, but not the other way
+        /// round: that list also has commands with an effect, such as `PUBLISH`, `SELECT`,
+        /// `CONFIG SET` or `SCRIPT LOAD`, commands that read no key, such as `PING` or
+        /// `INFO`, and scripts. Whatever is not here counts as a command that may have an
+        /// effect: see [`may_have_an_effect`].
+        pub fn only_reads_keys(cmd: &[u8]) -> bool {
+            matches!(cmd, $($name)|*)
+        }
+
+        /// The commands that `only_reads_keys` accepts.
+        #[cfg(test)]
+        const COMMANDS_THAT_ONLY_READ_KEYS: &[&[u8]] = &[$($name),*];
+    };
+}
+
+commands_that_only_read_keys!(
+    // Strings and bitmaps.
+    b"GET",
+    b"MGET",
+    b"GETRANGE",
+    b"SUBSTR",
+    b"STRLEN",
+    b"LCS",
+    b"GETBIT",
+    b"BITCOUNT",
+    b"BITPOS",
+    b"BITFIELD_RO",
+    // Keys.
+    b"EXISTS",
+    b"TYPE",
+    b"TTL",
+    b"PTTL",
+    b"EXPIRETIME",
+    b"PEXPIRETIME",
+    b"DUMP",
+    b"MEMORY USAGE",
+    b"OBJECT ENCODING",
+    b"OBJECT FREQ",
+    b"OBJECT IDLETIME",
+    b"OBJECT REFCOUNT",
+    // Hashes.
+    b"HGET",
+    b"HMGET",
+    b"HGETALL",
+    b"HKEYS",
+    b"HVALS",
+    b"HLEN",
+    b"HEXISTS",
+    b"HSTRLEN",
+    b"HRANDFIELD",
+    b"HSCAN",
+    // Lists.
+    b"LINDEX",
+    b"LLEN",
+    b"LPOS",
+    b"LRANGE",
+    // Sets.
+    b"SCARD",
+    b"SISMEMBER",
+    b"SMISMEMBER",
+    b"SMEMBERS",
+    b"SRANDMEMBER",
+    b"SSCAN",
+    b"SDIFF",
+    b"SINTER",
+    b"SINTERCARD",
+    b"SUNION",
+    b"SORT_RO",
+    // Sorted sets.
+    b"ZCARD",
+    b"ZCOUNT",
+    b"ZLEXCOUNT",
+    b"ZSCORE",
+    b"ZMSCORE",
+    b"ZRANK",
+    b"ZREVRANK",
+    b"ZRANGE",
+    b"ZRANGEBYLEX",
+    b"ZRANGEBYSCORE",
+    b"ZREVRANGE",
+    b"ZREVRANGEBYLEX",
+    b"ZREVRANGEBYSCORE",
+    b"ZRANDMEMBER",
+    b"ZSCAN",
+    b"ZDIFF",
+    b"ZINTER",
+    b"ZINTERCARD",
+    b"ZUNION",
+    // Geo.
+    b"GEODIST",
+    b"GEOHASH",
+    b"GEOPOS",
+    b"GEOSEARCH",
+    b"GEORADIUS_RO",
+    b"GEORADIUSBYMEMBER_RO",
+    // Streams.
+    b"XLEN",
+    b"XRANGE",
+    b"XREVRANGE",
+    b"XPENDING",
+    b"XINFO CONSUMERS",
+    b"XINFO GROUPS",
+    b"XINFO STREAM",
+    // JSON.
+    b"JSON.GET",
+    b"JSON.MGET",
+    b"JSON.TYPE",
+    b"JSON.STRLEN",
+    b"JSON.ARRLEN",
+    b"JSON.ARRINDEX",
+    b"JSON.OBJLEN",
+    b"JSON.OBJKEYS",
+    b"JSON.RESP",
+);
+
+/// Whether `cmd` may have an effect: whether it is anything but a plain read of keys
+/// ([`only_reads_keys`]). A request that may have an effect is one that a caller can give
+/// up (`RequestMark::abandon`): what was not written of it by then is not sent, so that it
+/// does not take effect later than what the caller did next.
+///
+/// It is asked for every request of a client whose callers await each reply, a plain read
+/// included, so it allocates nothing: it puts the name of the command in upper case, with
+/// its subcommand if it has one, as `Routable::command` does, in a buffer on the stack.
+pub fn may_have_an_effect(cmd: &Cmd) -> bool {
+    // Longer than the longest name of a command that only reads keys.
+    let mut name = [0u8; 32];
+    let Some(command) = cmd.arg_idx(0) else {
+        return true;
+    };
+    let Some(in_upper_case) = name.get_mut(..command.len()) else {
+        return true;
+    };
+    in_upper_case.copy_from_slice(command);
+    in_upper_case.make_ascii_uppercase();
+    let mut length = command.len();
+    if is_container_command(&name[..length]) {
+        if let Some(subcommand) = cmd.arg_idx(1) {
+            let Some(in_upper_case) = name.get_mut(length + 1..length + 1 + subcommand.len())
+            else {
+                return true;
+            };
+            in_upper_case.copy_from_slice(subcommand);
+            in_upper_case.make_ascii_uppercase();
+            name[length] = b' ';
+            length += 1 + subcommand.len();
+        }
+    }
+    !only_reads_keys(&name[..length])
+}
+
+/// Whether `pipeline` may have an effect: whether it is a transaction, or one of its
+/// commands may have an effect ([`may_have_an_effect`]).
+pub fn pipeline_may_have_an_effect(pipeline: &crate::Pipeline) -> bool {
+    pipeline.is_atomic() || pipeline.cmd_iter().any(|cmd| may_have_an_effect(cmd))
+}
+
+#[cfg(test)]
+mod only_reads_keys_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_only_reads_keys_is_a_readonly_command() {
+        for name in COMMANDS_THAT_ONLY_READ_KEYS {
+            assert!(
+                is_readonly_cmd(name),
+                "{} only reads keys, and is not a readonly command",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+
+    #[test]
+    fn a_readonly_command_with_an_effect_does_not_only_read_keys() {
+        for name in [
+            &b"PUBLISH"[..],
+            b"SPUBLISH",
+            b"SELECT",
+            b"AUTH",
+            b"HELLO",
+            b"CONFIG SET",
+            b"SCRIPT LOAD",
+            b"SCRIPT FLUSH",
+            b"ACL SETUSER",
+            b"CLIENT KILL",
+            b"MODULE LOAD",
+            b"CLUSTER FAILOVER",
+            b"SUBSCRIBE",
+            b"TOUCH",
+            b"PFCOUNT",
+            b"XREAD",
+            b"EVAL_RO",
+            b"FCALL_RO",
+            b"PING",
+            b"INFO",
+        ] {
+            assert!(is_readonly_cmd(name), "{}", String::from_utf8_lossy(name));
+            assert!(!only_reads_keys(name), "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn whatever_is_not_a_plain_read_of_keys_may_have_an_effect() {
+        let command = |words: &[&str]| {
+            let mut command = crate::cmd(words[0]);
+            for word in &words[1..] {
+                command.arg(*word);
+            }
+            command
+        };
+        assert!(!may_have_an_effect(&command(&["GET", "key"])));
+        assert!(!may_have_an_effect(&command(&["mget", "key", "other"])));
+        assert!(!may_have_an_effect(&command(&[
+            "OBJECT", "ENCODING", "key"
+        ])));
+        assert!(may_have_an_effect(&command(&["SET", "key", "value"])));
+        assert!(may_have_an_effect(&command(&[
+            "PUBLISH", "channel", "news"
+        ])));
+        assert!(may_have_an_effect(&command(&[
+            "CONFIG", "SET", "name", "value"
+        ])));
+        assert!(may_have_an_effect(&command(&["EVALSHA", "hash", "0"])));
+        assert!(may_have_an_effect(&command(&["PING"])));
+
+        // The same answer as with the name that `Routable::command` gives, for every
+        // command that only reads keys, in any case, and for names that do not fit.
+        for name in COMMANDS_THAT_ONLY_READ_KEYS {
+            let name = String::from_utf8_lossy(name);
+            let words: Vec<&str> = name.split(' ').collect();
+            let lower_case = name.to_ascii_lowercase();
+            let lower_case_words: Vec<&str> = lower_case.split(' ').collect();
+            for words in [&words, &lower_case_words] {
+                let mut command = command(words);
+                command.arg("key");
+                assert!(!may_have_an_effect(&command), "{name}");
+                assert_eq!(
+                    may_have_an_effect(&command),
+                    command
+                        .command()
+                        .map_or(true, |name| !only_reads_keys(&name)),
+                );
+            }
+        }
+        assert!(may_have_an_effect(&command(&["OBJECT"])));
+        assert!(may_have_an_effect(&command(&["OBJECT", "HELP"])));
+        assert!(may_have_an_effect(&command(&[&"X".repeat(40), "key"])));
+        assert!(may_have_an_effect(&command(&[
+            "OBJECT",
+            &"X".repeat(40),
+            "key"
+        ])));
+        assert!(may_have_an_effect(&crate::Cmd::new()));
+
+        let mut reads = crate::pipe();
+        reads
+            .cmd("GET")
+            .arg("key")
+            .cmd("HGET")
+            .arg("key")
+            .arg("field");
+        assert!(!pipeline_may_have_an_effect(&reads));
+        let mut with_a_write = crate::pipe();
+        with_a_write.cmd("GET").arg("key").cmd("DEL").arg("key");
+        assert!(pipeline_may_have_an_effect(&with_a_write));
+        let mut transaction = crate::pipe();
+        transaction.atomic().cmd("GET").arg("key");
+        assert!(pipeline_may_have_an_effect(&transaction));
+    }
+}
+
 /// Returns `true` if the given `cmd` is a readonly command.
 pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
     matches!(

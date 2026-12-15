@@ -482,9 +482,10 @@ where
     check_connection(&mut conn_details.conn, connection_timeout).await?;
     if read_from_replicas {
         // If READONLY is sent to primary nodes, it will have no effect
-        crate::cmd("READONLY")
-            .query_async::<_, ()>(&mut conn_details.conn)
-            .await?;
+        crate::RequestMark::outside_of_a_request(
+            crate::cmd("READONLY").query_async::<_, ()>(&mut conn_details.conn),
+        )
+        .await?;
     }
 
     Ok(())
@@ -497,10 +498,12 @@ async fn setup_management_connection<C>(conn: &mut C) -> RedisResult<()>
 where
     C: ConnectionLike + Connect + Send + 'static,
 {
-    crate::cmd("CLIENT")
-        .arg(&["SETNAME", MANAGEMENT_CONN_NAME])
-        .query_async::<_, ()>(conn)
-        .await?;
+    crate::RequestMark::outside_of_a_request(
+        crate::cmd("CLIENT")
+            .arg(&["SETNAME", MANAGEMENT_CONN_NAME])
+            .query_async::<_, ()>(conn),
+    )
+    .await?;
     Ok(())
 }
 
@@ -600,11 +603,18 @@ where
     }
 }
 
+/// Setting up and checking a connection is not part of a request, also when it is done
+/// while one is served: the commands for it are sent under no mark, here and in the two
+/// functions above.
 async fn check_connection<C>(conn: &mut C, timeout: std::time::Duration) -> RedisResult<()>
 where
     C: ConnectionLike + Send + 'static,
 {
-    tokio::time::timeout(timeout, crate::cmd("PING").query_async::<_, String>(conn)).await??;
+    tokio::time::timeout(
+        timeout,
+        crate::RequestMark::outside_of_a_request(crate::cmd("PING").query_async::<_, String>(conn)),
+    )
+    .await??;
     Ok(())
 }
 

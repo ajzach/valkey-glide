@@ -127,6 +127,7 @@ use self::{
     connections_container::{ConnectionAndAddress, ConnectionType, ConnectionsMap},
     connections_logic::connect_and_check_prepared,
 };
+use crate::request_mark::RequestMark;
 use crate::types::RetryMethod;
 
 /// Parses a `"host:port"` address string into its components.
@@ -250,14 +251,17 @@ where
         iam_token_provider: Option<Arc<dyn crate::client::IAMTokenProvider>>,
         cert_params_provider: Option<Arc<dyn crate::client::CertParamsProvider>>,
     ) -> RedisResult<ClusterConnection<C>> {
-        ClusterConnInner::new(
+        // Connecting is not part of a request, also when the client is created while one
+        // is served, as a lazy client is: its caller giving that request up does not stop
+        // the client from being created.
+        RequestMark::outside_of_a_request(ClusterConnInner::new(
             initial_nodes,
             cluster_params,
             push_sender,
             pubsub_synchronizer,
             iam_token_provider,
             cert_params_provider,
-        )
+        ))
         .await
         .map(|inner| {
             let inner_core = inner.inner.clone();
@@ -345,6 +349,7 @@ where
             .send(Message {
                 cmd: CmdArg::ClusterScan { cluster_scan_args },
                 sender,
+                mark: RequestMark::of_this_task(),
                 first_attempt_error: None,
             })
             .await
@@ -369,7 +374,25 @@ where
     }
 
     /// Send a command to the given `routing`. If `routing` is [None], it will be computed from `cmd`.
+    ///
+    /// The command is sent as part of the request that the task is making, and a caller that
+    /// drops this future gives that request up, as in
+    /// [`Self::route_command_with_fan_out_deadline`].
     pub async fn route_command(
+        &mut self,
+        cmd: &Cmd,
+        routing: cluster_routing::RoutingInfo,
+    ) -> RedisResult<Value> {
+        #[cfg(debug_assertions)]
+        self.count_a_request_in_no_scope(|| cluster_routing::may_have_an_effect(cmd));
+        let caller_left = AbandonIfDropped::new(RequestMark::of_this_task());
+        let result = self.route_borrowed_command_of_request(cmd, routing).await;
+        caller_left.finished();
+        result
+    }
+
+    /// The body of [`Self::route_command`].
+    async fn route_borrowed_command_of_request(
         &mut self,
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
@@ -391,7 +414,28 @@ where
     /// `None` it waits for every node. Takes the command as an `Arc`, so a caller
     /// that already holds one does not clone it; that shared command's watchdog
     /// fields then record its phase and retries.
+    ///
+    /// The command is sent as part of the request that the task is making
+    /// ([`RequestMark::scope`]), if it is making one. If the caller drops this future before
+    /// it is done, that request is given up: what was not written of it by then is not sent.
     pub async fn route_command_with_fan_out_deadline(
+        &mut self,
+        cmd: Arc<Cmd>,
+        routing: cluster_routing::RoutingInfo,
+        fan_out_deadline: Option<std::time::Instant>,
+    ) -> RedisResult<Value> {
+        #[cfg(debug_assertions)]
+        self.count_a_request_in_no_scope(|| cluster_routing::may_have_an_effect(&cmd));
+        let caller_left = AbandonIfDropped::new(RequestMark::of_this_task());
+        let result = self
+            .route_command_of_request(cmd, routing, fan_out_deadline)
+            .await;
+        caller_left.finished();
+        result
+    }
+
+    /// The body of [`Self::route_command_with_fan_out_deadline`].
+    async fn route_command_of_request(
         &mut self,
         cmd: Arc<Cmd>,
         routing: cluster_routing::RoutingInfo,
@@ -527,6 +571,7 @@ where
                     fan_out_deadline,
                 },
                 sender,
+                mark: RequestMark::of_this_task(),
                 first_attempt_error,
             })
             .await
@@ -720,6 +765,7 @@ where
                                 },
                                 error,
                             )),
+                            mark: RequestMark::of_this_task(),
                             sender,
                             info: RequestInfo {
                                 cmd: CmdArg::Cmd {
@@ -747,7 +793,30 @@ where
     ///   - `retry_server_error`: If `true`, retries commands on server errors (may cause reordering).
     ///   - `retry_connection_error`: If `true`, retries on connection errors (may lead to duplicate executions).
     ///     TODO: add wiki link.
+    ///
+    /// The pipeline is sent as part of the request that the task is making
+    /// ([`RequestMark::scope`]), if it is making one. If the caller drops this future before
+    /// it is done, that request is given up: what was not written of it by then is not sent.
     pub async fn route_pipeline<'a>(
+        &'a mut self,
+        pipeline: &'a crate::Pipeline,
+        offset: usize,
+        count: usize,
+        route: Option<SingleNodeRoutingInfo>,
+        pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+    ) -> RedisResult<Vec<Value>> {
+        #[cfg(debug_assertions)]
+        self.count_a_request_in_no_scope(|| cluster_routing::pipeline_may_have_an_effect(pipeline));
+        let caller_left = AbandonIfDropped::new(RequestMark::of_this_task());
+        let result = self
+            .route_pipeline_of_request(pipeline, offset, count, route, pipeline_retry_strategy)
+            .await;
+        caller_left.finished();
+        result
+    }
+
+    /// The body of [`Self::route_pipeline`].
+    async fn route_pipeline_of_request<'a>(
         &'a mut self,
         pipeline: &'a crate::Pipeline,
         offset: usize,
@@ -767,6 +836,7 @@ where
                     pipeline_retry_strategy: pipeline_retry_strategy.unwrap_or_default(),
                 },
                 sender,
+                mark: RequestMark::of_this_task(),
                 first_attempt_error: None,
             })
             .await
@@ -787,6 +857,36 @@ where
                 Response::ClusterScanResult(..) | Response::Single(_) => unreachable!(),
             })
     }
+    /// How many requests that may have an effect
+    /// ([`cluster_routing::may_have_an_effect`]) reached this client with nobody having
+    /// said whether they are part of a request of a caller: in no scope
+    /// ([`RequestMark::runs_in_no_scope`]). Only for a client whose callers await each
+    /// reply.
+    ///
+    /// A binding that lets a caller give a request up runs each such request under a mark
+    /// ([`RequestMark::scope`]), so that what was not written of it stops when the caller
+    /// leaves, and runs the work of the client for itself outside of any request
+    /// ([`RequestMark::outside_of_a_request`]). A request counted here is one that lost its
+    /// mark on the way and would go on. For the tests of a binding, which can ask for zero:
+    /// it exists in debug builds only.
+    #[cfg(debug_assertions)]
+    pub fn requests_in_no_scope(&self) -> u64 {
+        self.inner_core
+            .get_cluster_param(|params| params.requests_in_no_scope.load(Ordering::Acquire))
+    }
+
+    #[cfg(debug_assertions)]
+    fn count_a_request_in_no_scope(&self, may_have_an_effect: impl FnOnce() -> bool) {
+        if !RequestMark::runs_in_no_scope() {
+            return;
+        }
+        self.inner_core.get_cluster_param(|params| {
+            if params.caller_awaits_each_reply && may_have_an_effect() {
+                params.requests_in_no_scope.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+    }
+
     /// Update the password used to authenticate with all cluster servers
     pub async fn update_connection_password(
         &mut self,
@@ -878,6 +978,9 @@ where
             .send(Message {
                 cmd: CmdArg::OperationRequest(operation_request),
                 sender,
+                // What the client does to itself is not part of a request of a caller: it
+                // is done whole, whoever gave what up.
+                mark: None,
                 first_attempt_error: None,
             })
             .await
@@ -1633,6 +1736,8 @@ impl RedirectNode {
 struct Message<C: Sized> {
     cmd: CmdArg<C>,
     sender: oneshot::Sender<RedisResult<Response>>,
+    /// The mark of the request of a caller that the message is sent for.
+    mark: Option<RequestMark>,
     /// The error of an attempt the caller already made on its own task (the single-node fast
     /// path in [`ClusterConnection::route_on_fast_path`]). `start_send` puts the request into
     /// `in_flight_requests` with this as its first attempt's result, where an attempt the event
@@ -2064,13 +2169,69 @@ mod iam_token_refresh_tests {
     }
 }
 
+/// Gives up the request of a mark if it is dropped before the request is done, as when the
+/// caller of `route_command` or `route_pipeline` stops waiting and drops their future.
+struct AbandonIfDropped(Option<RequestMark>);
+
+impl AbandonIfDropped {
+    fn new(mark: Option<RequestMark>) -> Self {
+        Self(mark)
+    }
+
+    /// The request is done: there is nothing to give up.
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbandonIfDropped {
+    fn drop(&mut self) {
+        if let Some(mark) = self.0.take() {
+            mark.abandon();
+        }
+    }
+}
+
 struct PendingRequest<C> {
     retry: u32,
     /// The failure of a first attempt that the caller made itself, outside the driver. The
     /// driver takes it as the outcome of the request's first attempt, instead of making one.
     first_attempt_failure: Option<(OperationTarget, RedisError)>,
+    /// The mark of the request of a caller that this request is part of. The driver works
+    /// on the request under it (`Request::poll`), so the connections it sends through see
+    /// it, and the requests it splits into take it.
+    mark: Option<RequestMark>,
     sender: oneshot::Sender<RedisResult<Response>>,
     info: RequestInfo<C>,
+}
+
+impl<C> PendingRequest<C> {
+    /// Whether the caller gave up the request that this one is part of
+    /// (`RequestMark::abandon`). No connection writes anything of it any more.
+    fn is_abandoned(&self) -> bool {
+        self.mark.as_ref().is_some_and(RequestMark::is_abandoned)
+    }
+
+    /// The answer of the request once it was given up. It says that the request was not
+    /// sent only if no part of the request of its caller was written: a part that was may
+    /// have taken effect, and its caller may still wait for it, as the caller of a client
+    /// that is being closed does.
+    fn rejection(&self) -> RedisError {
+        match &self.mark {
+            Some(mark) => mark.rejection_by_what_was_written(),
+            None => RequestMark::rejection(),
+        }
+    }
+
+    /// Whether the request, which was given up, ends as the attempt that went out for it
+    /// ends: only its client gave it up, as a client that is being closed does, so its
+    /// caller may still wait for it, and a part of it was written.
+    fn ends_as_its_attempt(&self) -> bool {
+        match &self.mark {
+            Some(mark) => mark.is_given_up_only_by_its_client() && mark.wrote_a_part(),
+            None => false,
+        }
+    }
 }
 
 pin_project! {
@@ -2157,11 +2318,70 @@ where
 {
     type Output = Next<C>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
+        // The driver works on the request under the mark of the request of its caller:
+        // whatever is sent meanwhile is sent under it, and a request that this one splits
+        // into takes it.
+        match self
+            .request
+            .as_ref()
+            .and_then(|request| request.mark.clone())
+        {
+            Some(mark) => mark.sync_scope(|| self.poll_under_its_mark(cx)),
+            None => self.poll_under_its_mark(cx),
+        }
+    }
+}
+
+impl<C> Request<C>
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+{
+    fn poll_under_its_mark(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Next<C>> {
         let mut this = self.as_mut().project();
         // If the sender is closed, the caller is no longer waiting for the reply, and it is ambiguous
         // whether they expect the side-effect of the request to happen or not.
         if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
+            return Poll::Ready(Next::Done);
+        }
+        // The caller gave the request up, or its client gave up every request, and the
+        // request that the client made for it may still await an answer. No connection
+        // would write it now.
+        if this.request.as_ref().unwrap().is_abandoned() {
+            // Only its client gave the request up, as a client that is being closed does,
+            // and a part of the request was written: its caller still waits for it. The
+            // request ends as the attempt that is on its way ends, as it does for a client
+            // that is closed without marks: its caller gets the reply, or the error if the
+            // request is not sent again for that error. Nothing more is sent for the
+            // request: where it would be sent again or redirected, it ends with the answer
+            // of a request that was sent, and no connection or slot is looked after for
+            // it.
+            if this.request.as_ref().unwrap().ends_as_its_attempt() {
+                if let RequestStateProj::Future { future } = this.future.as_mut().project() {
+                    let answer = match ready!(future.poll(cx)) {
+                        Ok(item) => Ok(item),
+                        Err((_, err)) => match err.retry_method() {
+                            RetryMethod::NoRetry | RetryMethod::Reconnect => Err(err),
+                            _ => Err(this.request.as_ref().unwrap().rejection()),
+                        },
+                    };
+                    self.respond(answer);
+                    return Poll::Ready(Next::Done);
+                }
+            }
+            // Otherwise it ends here, also if it was waiting to be retried and also if its
+            // reply is here. The answer is the one a connection gives: it is not retried,
+            // and it is not a failure of a connection. It says that the request was not
+            // sent only if nothing of the request was written.
+            //
+            // Only a request that the driver holds ends here: one that the driver sent, or
+            // one whose first attempt, made from the task of its caller, came back with an
+            // error (`Message::first_attempt_error`). A request whose first attempt got its
+            // reply in the task of its caller (`ClusterConnection::route_on_fast_path`)
+            // never reaches the driver: it ends with that reply, also if its caller gave it
+            // up after it was written.
+            let rejection = this.request.as_ref().unwrap().rejection();
+            self.respond(Err(rejection));
             return Poll::Ready(Next::Done);
         }
         let future = match this.future.as_mut().project() {
@@ -2401,7 +2621,7 @@ where
                         this.future.set(RequestState::Sleep {
                             sleep: boxed_sleep(sleep_duration),
                         });
-                        self.poll(cx)
+                        self.poll_under_its_mark(cx)
                     }
                     RetryMethod::Reconnect | RetryMethod::ReconnectAndRetry => {
                         log_warn_rate_limited!(
@@ -4207,6 +4427,7 @@ where
                             Some(PendingRequest {
                                 retry: 0,
                                 first_attempt_failure: None,
+                                mark: RequestMark::of_this_task(),
                                 sender,
                                 info: RequestInfo {
                                     cmd: CmdArg::Cmd {
@@ -4935,6 +5156,11 @@ where
             if request.sender.is_closed() {
                 continue; // caller already gave up (e.g. client-side timeout)
             }
+            if request.is_abandoned() {
+                let rejection = request.rejection();
+                let _ = request.sender.send(Err(rejection));
+                continue;
+            }
             if self.recovery_queue.len() < cap {
                 self.recovery_queue.push_back(request);
             } else {
@@ -4980,6 +5206,11 @@ where
         while let Some(request) = self.recovery_queue.pop_front() {
             if request.sender.is_closed() {
                 continue; // caller gave up
+            }
+            if request.is_abandoned() {
+                let rejection = request.rejection();
+                let _ = request.sender.send(Err(rejection));
+                continue;
             }
             let future = Self::try_request(request.info.clone(), self.inner.clone()).boxed();
             self.in_flight_requests.push(Request {
@@ -5235,6 +5466,11 @@ where
             // requests callers care about (load shedding). It will be ambiguous whether the
             // request actually goes through regardless.
             if request.sender.is_closed() {
+                continue;
+            }
+            if request.is_abandoned() {
+                let rejection = request.rejection();
+                let _ = request.sender.send(Err(rejection));
                 continue;
             }
 
@@ -5570,6 +5806,7 @@ where
         let Message {
             cmd,
             sender,
+            mark,
             first_attempt_error,
         } = msg;
 
@@ -5577,6 +5814,7 @@ where
         let request = PendingRequest {
             retry: 0,
             first_attempt_failure: None,
+            mark,
             sender,
             info,
         };
@@ -6970,6 +7208,7 @@ mod recovery_queue_tests {
         let request = PendingRequest {
             retry: 0,
             first_attempt_failure: None,
+            mark: None,
             sender,
             info: RequestInfo {
                 cmd: CmdArg::OperationRequest(Operation::GetUsername),
@@ -8335,6 +8574,154 @@ pub(super) mod refresh_task_resolution_tests {
 
     pub(crate) fn core_with_non_idempotent_resolver() -> Arc<InnerCore<RecordingConnection>> {
         core_with_resolver(Arc::new(NonIdempotentResolver))
+    }
+
+    /// The sub-pipelines that a pipeline is split into are part of the request of a caller
+    /// that the pipeline is part of. Without its mark, the driver would send a sub-pipeline
+    /// that it held back after the caller gave the request up.
+    #[tokio::test]
+    async fn the_sub_pipelines_of_a_pipeline_take_the_mark_of_its_request() {
+        let core = core_with_non_idempotent_resolver();
+        let sub_pipelines = || {
+            let mut pipeline = crate::Pipeline::new();
+            pipeline.add_command(crate::cmd("SET").arg("key").arg("value").clone());
+            HashMap::from([(
+                "node:6379".to_string(),
+                super::pipeline_routing::NodePipelineContext {
+                    pipeline,
+                    connection: RecordingConnection { port: 6379 },
+                    command_indices: vec![(0, None, false)],
+                },
+            )])
+        };
+        // The id of the mark of each request that is in the queue of the driver.
+        let marks_in_the_queue = || {
+            let mut queue = core.pending_requests_rx.lock().unwrap();
+            let mut marks = Vec::new();
+            while let Ok(request) = queue.try_recv() {
+                marks.push(request.mark.as_ref().map(RequestMark::id));
+            }
+            marks
+        };
+
+        let requests = crate::AbandonedRequests::new();
+        let of_a_request = RequestMark::new(&requests, 9).scope(collect_and_send_pending_requests(
+            sub_pipelines(),
+            core.clone(),
+            0,
+            PipelineRetryStrategy::default(),
+        ));
+        tokio::pin!(of_a_request);
+        assert!(futures::poll!(of_a_request.as_mut()).is_pending());
+        assert_eq!(marks_in_the_queue(), vec![Some(9)]);
+
+        let of_no_request = collect_and_send_pending_requests(
+            sub_pipelines(),
+            core.clone(),
+            0,
+            PipelineRetryStrategy::default(),
+        );
+        tokio::pin!(of_no_request);
+        assert!(futures::poll!(of_no_request.as_mut()).is_pending());
+        assert_eq!(marks_in_the_queue(), vec![None]);
+    }
+
+    /// A request in a queue of the driver, of a request of a caller that wrote a part and
+    /// was given up after that, as when the client of a write that reached one of its nodes
+    /// is closed.
+    fn request_given_up_after_a_part_was_written() -> (
+        PendingRequest<RecordingConnection>,
+        oneshot::Receiver<RedisResult<Response>>,
+    ) {
+        let requests = crate::AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        assert!(mark.write_unless_abandoned(|| ()).is_some());
+        requests.abandon_all();
+        let (sender, receiver) = oneshot::channel();
+        let request = PendingRequest {
+            retry: 1,
+            first_attempt_failure: None,
+            mark: Some(mark),
+            sender,
+            info: RequestInfo {
+                cmd: CmdArg::OperationRequest(Operation::GetUsername),
+            },
+        };
+        (request, receiver)
+    }
+
+    /// A driver that recovers nothing and has no request on its way.
+    fn driver_of(
+        core: Arc<InnerCore<RecordingConnection>>,
+    ) -> ClusterConnInner<RecordingConnection> {
+        ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::PollComplete,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The request was answered, and not as one that was not sent.
+    fn assert_answered_as_sent(mut receiver: oneshot::Receiver<RedisResult<Response>>) {
+        let error = receiver
+            .try_recv()
+            .expect("the request was answered")
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+    }
+
+    /// The driver takes the requests that wait for it. One that was given up after a part
+    /// of it was written is answered there, and not as one that was not sent.
+    #[tokio::test]
+    async fn a_request_given_up_after_writing_is_answered_as_sent_where_the_driver_takes_it() {
+        let core = core_with_non_idempotent_resolver();
+        let mut driver = driver_of(core.clone());
+        let (request, receiver) = request_given_up_after_a_part_was_written();
+        assert!(core.pending_requests_tx.send(request).is_ok());
+
+        let taken = std::future::poll_fn(|cx| Poll::Ready(driver.poll_complete(cx)));
+        let _ = taken.await;
+
+        assert_answered_as_sent(receiver);
+        assert!(driver.in_flight_requests.is_empty());
+    }
+
+    /// The same where a driver that recovers puts aside the requests that wait for it.
+    #[tokio::test]
+    async fn a_request_given_up_after_writing_is_answered_as_sent_where_it_is_put_aside() {
+        let core = core_with_non_idempotent_resolver();
+        let mut driver = driver_of(core.clone());
+        let (request, receiver) = request_given_up_after_a_part_was_written();
+        assert!(core.pending_requests_tx.send(request).is_ok());
+
+        driver.buffer_pending_requests_to_recovery_queue();
+
+        assert_answered_as_sent(receiver);
+        assert!(driver.recovery_queue.is_empty());
+    }
+
+    /// The same where the driver takes back the requests that it put aside: the request
+    /// was given up while it waited there.
+    #[tokio::test]
+    async fn a_request_given_up_after_writing_is_answered_as_sent_where_it_is_taken_back() {
+        let mut driver = driver_of(core_with_non_idempotent_resolver());
+        let (request, receiver) = request_given_up_after_a_part_was_written();
+        driver.recovery_queue.push_back(request);
+
+        driver.drain_recovery_queue_to_inflight();
+
+        assert_answered_as_sent(receiver);
+        assert!(driver.in_flight_requests.is_empty());
     }
 
     #[test]
@@ -9720,5 +10107,1674 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(core
             .fast_path_connection(&routing(SlotAddr::ReplicaRequired))
             .is_none());
+    }
+}
+
+/// Tests of a cluster client whose connections are real `MultiplexedConnection`s, over a
+/// socket that is kept in memory: the driver and the connection work together as they do
+/// against a server, and a test sees what would reach the socket of a node.
+#[cfg(test)]
+mod tests_over_real_connections {
+    use super::*;
+    use crate::cmd::SendBuf;
+    use crate::{cmd, AbandonedRequests, ConnectionAddr};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    /// A node of a test: what its socket got, and whether the socket takes more.
+    struct Node {
+        port: u16,
+        /// The slots of the cluster as the node tells them: the first and the last slot of a
+        /// range, and the port of the node that owns it.
+        slots: Vec<(u16, u16, u16)>,
+        /// The commands that a connection to the node was handed, in order.
+        handed: Mutex<Vec<String>>,
+        /// The commands that reached the socket, in order.
+        written: Mutex<Vec<String>>,
+        /// While set, the socket takes nothing: what a connection was handed stays with it.
+        stalled: AtomicBool,
+        /// While set, the node keeps the replies of what it got.
+        silent: AtomicBool,
+        /// While set, the node answers with an error whatever is not part of connecting.
+        fails: AtomicBool,
+        /// While set, the node does not apply a `SET`: it answers it with `TRYAGAIN`, as a
+        /// node does for a command that it cannot serve yet.
+        tries_again: AtomicBool,
+        /// How many connections were opened to the node.
+        connections: AtomicUsize,
+        /// While set, the node does not apply an `MSET`: it answers it with this redirect to
+        /// the node at the port, as a node does for a slot that moved or that migrates.
+        redirects: Mutex<Option<(crate::types::ServerErrorKind, u16)>>,
+        /// The connections that were opened to the node.
+        opened: Mutex<Vec<MultiplexedConnection>>,
+    }
+
+    impl Node {
+        fn got(&self, command: &str) -> bool {
+            self.written
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|written| written == command)
+        }
+
+        /// Whether a connection to the node was handed `command`, written or not.
+        fn was_handed(&self, command: &str) -> bool {
+            self.handed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|handed| handed == command)
+        }
+
+        /// How many connections were opened to the node. A test that tells what a
+        /// connection did with a part by what the same connection got after it checks that
+        /// no connection was opened meanwhile.
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        /// How many times a connection to the node was handed `command`, written or not.
+        fn times_handed(&self, command: &str) -> usize {
+            self.handed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|handed| *handed == command)
+                .count()
+        }
+
+        fn hand(&self, cmd: &Cmd) {
+            // One command, or `ASKING` and the command that goes right after it.
+            for words in commands_in(&cmd.get_packed_command()) {
+                self.handed.lock().unwrap().push(words.join(" "));
+            }
+        }
+
+        /// Records `command` as written and answers it as a node of its cluster.
+        fn reply_to(&self, command: &[String]) -> Value {
+            self.written.lock().unwrap().push(command.join(" "));
+            let redirect = *self.redirects.lock().unwrap();
+            match command[0].to_ascii_uppercase().as_str() {
+                "PING" => Value::SimpleString("PONG".into()),
+                "MSET" if redirect.is_some() => {
+                    let (kind, port) = redirect.unwrap();
+                    let slot = crate::cluster_topology::get_slot(command[1].as_bytes());
+                    Value::ServerError(ServerError::KnownError {
+                        kind,
+                        detail: Some(format!("{slot} 127.0.0.1:{port}")),
+                    })
+                }
+                "GET" => Value::Nil,
+                "MGET" => Value::Array(vec![Value::Nil; command.len() - 1]),
+                "CLUSTER" => Value::Array(
+                    self.slots
+                        .iter()
+                        .map(|(first, last, port)| {
+                            Value::Array(vec![
+                                Value::Int((*first).into()),
+                                Value::Int((*last).into()),
+                                Value::Array(vec![
+                                    Value::BulkString(b"127.0.0.1".to_vec().into()),
+                                    Value::Int((*port).into()),
+                                ]),
+                            ])
+                        })
+                        .collect(),
+                ),
+                "SET" if self.tries_again.load(Ordering::SeqCst) => {
+                    Value::ServerError(ServerError::KnownError {
+                        kind: crate::types::ServerErrorKind::TryAgain,
+                        detail: None,
+                    })
+                }
+                _ if self.fails.load(Ordering::SeqCst) => {
+                    Value::ServerError(ServerError::ExtensionError {
+                        code: "ERR".to_string(),
+                        detail: Some("the node of the test fails".to_string()),
+                    })
+                }
+                _ => Value::Okay,
+            }
+        }
+    }
+
+    /// The nodes of the tests that run, by port. A test uses a port of its own.
+    static NODES: Mutex<Vec<Arc<Node>>> = Mutex::new(Vec::new());
+
+    /// A node that owns every slot.
+    fn new_node(port: u16) -> Arc<Node> {
+        node_of_a_cluster(port, vec![(0, 16383, port)])
+    }
+
+    /// Two nodes of one cluster: the first owns the lower half of the slots and the second
+    /// the upper half.
+    fn new_nodes(first: u16, second: u16) -> (Arc<Node>, Arc<Node>) {
+        let slots = vec![(0, 8191, first), (8192, 16383, second)];
+        (
+            node_of_a_cluster(first, slots.clone()),
+            node_of_a_cluster(second, slots),
+        )
+    }
+
+    fn node_of_a_cluster(port: u16, slots: Vec<(u16, u16, u16)>) -> Arc<Node> {
+        let node = Arc::new(Node {
+            port,
+            slots,
+            handed: Mutex::default(),
+            written: Mutex::default(),
+            stalled: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            fails: AtomicBool::new(false),
+            tries_again: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            redirects: Mutex::default(),
+            opened: Mutex::default(),
+        });
+        NODES.lock().unwrap().push(node.clone());
+        node
+    }
+
+    fn node_at(port: u16) -> Arc<Node> {
+        NODES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|node| node.port == port)
+            .expect("the test made a node for this port")
+            .clone()
+    }
+
+    /// The commands packed in `bytes`, each as its words.
+    fn commands_in(bytes: &[u8]) -> Vec<Vec<String>> {
+        fn line(bytes: &[u8], at: usize) -> (&[u8], usize) {
+            let end = at
+                + bytes[at..]
+                    .windows(2)
+                    .position(|window| window == b"\r\n")
+                    .expect("a complete line");
+            (&bytes[at..end], end + 2)
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let mut commands = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let (header, mut next) = line(bytes, at);
+            let mut words = Vec::new();
+            for _ in 0..number(&header[1..]) {
+                let (length, start) = line(bytes, next);
+                let end = start + number(&length[1..]);
+                words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                next = end + 2;
+            }
+            commands.push(words);
+            at = next;
+        }
+        commands
+    }
+
+    /// The socket of a connection to a node: it answers what is written to it.
+    struct NodeSocket {
+        node: Arc<Node>,
+        replies: VecDeque<RedisResult<Value>>,
+        reader: Option<Waker>,
+    }
+
+    impl Stream for NodeSocket {
+        type Item = RedisResult<Value>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.node.silent.load(Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match self.replies.pop_front() {
+                Some(reply) => Poll::Ready(Some(reply)),
+                None => {
+                    self.reader = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    impl Sink<SendBuf> for NodeSocket {
+        type Error = RedisError;
+
+        fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.node.stalled.load(Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: SendBuf) -> Result<(), Self::Error> {
+            let bytes = match item {
+                SendBuf::Contiguous(bytes) => bytes,
+                SendBuf::Segmented(segments) => segments.to_contiguous(),
+            };
+            for command in commands_in(&bytes) {
+                let reply = self.node.reply_to(&command);
+                self.replies.push_back(Ok(reply));
+            }
+            if let Some(reader) = self.reader.take() {
+                reader.wake();
+            }
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A real connection to a node of a test, which tells the node what it is handed.
+    #[derive(Clone)]
+    struct OverMemory {
+        connection: MultiplexedConnection,
+        node: Arc<Node>,
+    }
+
+    /// Lets the other tasks run until `done`, and fails if it never is.
+    async fn wait_until(done: impl Fn() -> bool) {
+        for _ in 0..100_000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the condition was not reached");
+    }
+
+    impl Connect for OverMemory {
+        fn connect<'a, T>(
+            info: T,
+            response_timeout: Duration,
+            _connection_timeout: Duration,
+            _socket_addr: Option<SocketAddr>,
+            _glide_connection_options: GlideConnectionOptions,
+        ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(async move {
+                let ConnectionAddr::Tcp(_, port) = info.into_connection_info()?.addr else {
+                    unreachable!("the tests use TCP addresses");
+                };
+                let node = node_at(port);
+                node.connections.fetch_add(1, Ordering::SeqCst);
+                let socket = NodeSocket {
+                    node: node.clone(),
+                    replies: VecDeque::new(),
+                    reader: None,
+                };
+                let (connection, writer) =
+                    MultiplexedConnection::over_sink_for_tests(socket, response_timeout).await;
+                tokio::spawn(writer);
+                node.opened.lock().unwrap().push(connection.clone());
+                Ok((Self { connection, node }, None))
+            })
+        }
+
+        /// As the connection of a client does, which this one wraps: `ASKING` goes in front
+        /// of the command, in the same write.
+        fn sends_asking_with_command() -> bool {
+            true
+        }
+    }
+
+    impl ConnectionLike for OverMemory {
+        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            self.node.hand(cmd);
+            self.connection.req_packed_command(cmd)
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            pipeline: &'a crate::Pipeline,
+            offset: usize,
+            count: usize,
+            pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            for cmd in pipeline.cmd_iter() {
+                self.node.hand(cmd);
+            }
+            self.connection
+                .req_packed_commands(pipeline, offset, count, pipeline_retry_strategy)
+        }
+
+        fn get_db(&self) -> i64 {
+            self.connection.get_db()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.connection.is_closed()
+        }
+    }
+
+    /// A client of the node at `port`, whose callers await each reply.
+    async fn client_of(port: u16) -> ClusterConnection<OverMemory> {
+        crate::cluster::ClusterClient::builder(vec![format!("redis://127.0.0.1:{port}")])
+            .caller_awaits_each_reply(true)
+            .retries(0)
+            .build()
+            .unwrap()
+            .get_async_generic_connection::<OverMemory>()
+            .await
+            .unwrap()
+    }
+
+    /// A client of the node at `port`, whose callers await each reply, and which sends a
+    /// command again once if a node redirects it or the connection of its node is lost.
+    async fn client_that_sends_again(port: u16) -> ClusterConnection<OverMemory> {
+        crate::cluster::ClusterClient::builder(vec![format!("redis://127.0.0.1:{port}")])
+            .caller_awaits_each_reply(true)
+            .retries(1)
+            .build()
+            .unwrap()
+            .get_async_generic_connection::<OverMemory>()
+            .await
+            .unwrap()
+    }
+
+    /// The route to the node at `port` by its address. Only the driver serves it: the task of
+    /// a caller sends a command itself only if the route of the command is a slot
+    /// (`InnerCore::fast_path_connection`).
+    fn by_the_address_of(port: u16) -> RoutingInfo {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+    }
+
+    /// Sends `command` to the node at `port` in one of the two ways in which a command for
+    /// one node leaves a client. Routed by its key, the task of its caller sends it itself
+    /// while the connection of the node is at hand (`ClusterConnection::route_on_fast_path`).
+    /// If `through_the_driver`, it is routed by the address of the node, which only the
+    /// driver serves (`by_the_address_of`).
+    ///
+    /// A test that runs its tasks on one thread tells which of the two happened: only the
+    /// caller runs during its first poll, so after it a connection was handed the command if
+    /// the caller sent it itself, and none was if the caller left it to the driver.
+    async fn send_to_the_node_at(
+        port: u16,
+        connection: &mut ClusterConnection<OverMemory>,
+        command: &Cmd,
+        through_the_driver: bool,
+    ) -> RedisResult<Value> {
+        if through_the_driver {
+            let route = by_the_address_of(port);
+            connection.route_command(command, route).await
+        } else {
+            command.query_async::<_, Value>(connection).await
+        }
+    }
+
+    /// Waits until `done` for as long as a client may take to rebuild its slots or to
+    /// reconnect to a node, and fails if it never is.
+    async fn wait_for(done: impl Fn() -> bool) {
+        for _ in 0..2_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the condition was not reached in 10 s");
+    }
+
+    /// The node closes the connections that it has. Returns once what such a connection is
+    /// handed fails without being sent, which is what the driver finds when it hands a part
+    /// to it: until the task that wrote for the connection is gone, what the connection is
+    /// handed is lost with it, and the driver does not send that again.
+    async fn close_the_connections_of(node: &Node) {
+        let connections: Vec<_> = node.opened.lock().unwrap().drain(..).collect();
+        for connection in &connections {
+            connection.kill();
+        }
+        for connection in &connections {
+            let mut tries = 0;
+            loop {
+                match connection.send_packed_command(&cmd("PING")).await {
+                    Err(error) if error.kind() == ErrorKind::FatalSendError => break,
+                    _ => {
+                        tries += 1;
+                        assert!(tries < 1_000, "a closed connection still takes commands");
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The driver hands a write to the connection of its node, and the caller of the write
+    /// gives it up before the connection writes it. Only the connection can stop it then, and
+    /// it can only if the mark that the caller put on its request crossed the driver with
+    /// the write.
+    ///
+    /// The write goes through the driver because the test routes it by the address of its
+    /// node (`by_the_address_of`), and the test checks that it did: after the first poll of
+    /// its caller no connection was handed the write, which waits in the queue of the driver.
+    /// The driver also sends a write that is routed by its key whenever the task of its
+    /// caller does not send it itself (`InnerCore::fast_path_connection` tells when), and
+    /// every time that a write is sent again. A write that is routed by its key and finds
+    /// the connection of its node at hand leaves from the task of its caller instead:
+    /// `a_write_handed_from_the_task_of_its_caller_is_not_written_once_given_up`.
+    #[tokio::test]
+    async fn a_write_given_up_after_the_driver_handed_it_to_a_connection_is_not_written() {
+        let node = new_node(7001);
+        let mut connection = client_of(7001).await;
+
+        // The client works: a write reaches the socket, through the connection of the node.
+        let mut first = cmd("SET");
+        first.arg("key").arg("first");
+        assert_eq!(
+            first
+                .query_async::<_, Value>(&mut connection)
+                .await
+                .unwrap(),
+            Value::Okay
+        );
+        assert!(node.got("SET key first"));
+        let connections = node.connections();
+
+        // The socket takes nothing more for now.
+        node.stalled.store(true, Ordering::SeqCst);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        let mut second = cmd("SET");
+        second.arg("key").arg("second");
+        let mut connection_of_the_write = connection.clone();
+        let setting = mark
+            .clone()
+            .scope(connection_of_the_write.route_command(&second, by_the_address_of(7001)));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // The caller left the write with the driver: no connection was handed it yet.
+        assert!(!node.was_handed("SET key second"));
+        // The driver hands the write to the connection of the node, where it waits for the
+        // socket. Only then does its caller give it up: from here on only the connection can
+        // stop it.
+        wait_until(|| node.was_handed("SET key second")).await;
+        assert!(!node.got("SET key second"));
+        mark.abandon();
+        node.stalled.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        assert!(
+            error.to_string().contains(crate::ABANDONED_REQUEST_ERROR),
+            "{error}"
+        );
+        // What the caller sends next reaches the node, and the write never does.
+        let mut get = cmd("GET");
+        get.arg("key");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(node.got("GET key"));
+        assert!(!node.got("SET key second"));
+        // The read went through the connection that held the write: the node has no other,
+        // and the driver handed the write to it once.
+        assert_eq!(node.connections(), connections);
+        assert_eq!(node.times_handed("SET key second"), 1);
+    }
+
+    /// The same write, when its caller does not give it up: it is written once the socket
+    /// takes it. Without this, the test above could pass because the write never got as
+    /// far as the connection, and so could
+    /// `a_write_handed_from_the_task_of_its_caller_is_not_written_once_given_up`: the write
+    /// is one that the task of its caller hands to the connection, and one that the driver
+    /// hands to it (`driver`).
+    #[tokio::test]
+    async fn a_write_that_waits_for_the_socket_is_written_when_the_socket_takes_it() {
+        for (port, driver) in [(7002, false), (7045, true)] {
+            let node = new_node(port);
+            let mut connection = client_of(port).await;
+
+            node.stalled.store(true, Ordering::SeqCst);
+            let requests = AbandonedRequests::new();
+            let mark = RequestMark::new(&requests, 1);
+            let mut set = cmd("SET");
+            set.arg("key").arg("value");
+            let sending = send_to_the_node_at(port, &mut connection, &set, driver);
+            let setting = mark.clone().scope(sending);
+            tokio::pin!(setting);
+            assert!(futures::poll!(setting.as_mut()).is_pending());
+            // Only the caller ran so far: it handed the write over, or left it to the driver.
+            assert_eq!(node.was_handed("SET key value"), !driver);
+            wait_until(|| node.was_handed("SET key value")).await;
+            assert!(!node.got("SET key value"));
+            node.stalled.store(false, Ordering::SeqCst);
+
+            assert_eq!(setting.await.unwrap(), Value::Okay);
+            assert!(node.got("SET key value"));
+            assert!(!mark.is_abandoned());
+        }
+    }
+
+    /// Sends a `SET` to a new node at `port`, which gets the write and keeps its answer. The
+    /// client of the write gives up every request, as a client that is being closed does:
+    /// the caller of the write still waits. Then the node answers, with an error if
+    /// `node_fails`. Returns how the write ends.
+    ///
+    /// The task of the caller sends the write, or the driver does if `through_the_driver`
+    /// (`send_to_the_node_at`), and the first poll of the caller tells which.
+    async fn client_gives_up_a_sent_write(
+        port: u16,
+        node_fails: bool,
+        through_the_driver: bool,
+    ) -> RedisResult<Value> {
+        let node = new_node(port);
+        let mut connection = client_of(port).await;
+        node.fails.store(node_fails, Ordering::SeqCst);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // The node gets the write and keeps its answer.
+        node.silent.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let sending = send_to_the_node_at(port, &mut connection, &set, through_the_driver);
+        let setting = mark.clone().scope(sending);
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // Only the caller ran so far: it handed the write over, or left it to the driver.
+        assert_eq!(node.was_handed("SET key value"), !through_the_driver);
+        wait_until(|| node.got("SET key value")).await;
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        requests.abandon_all();
+        node.silent.store(false, Ordering::SeqCst);
+
+        let ended = setting.await;
+        // Nothing sent the write again meanwhile.
+        assert_eq!(node.times_handed("SET key value"), 1);
+        ended
+    }
+
+    /// A write reached its node and waits for the reply, and its client gives up every
+    /// request, as a client that is being closed does: the caller of the write still waits.
+    /// The reply comes after that, and the caller gets it, as the caller of a client that
+    /// is closed without marks does. It is so if the task of the caller sent the write, which
+    /// awaits the reply of the connection itself, and if the driver sent it (`driver`), which
+    /// lets a request that only its client gave up end as its attempt ends.
+    #[tokio::test]
+    async fn a_write_that_reached_its_node_gets_its_reply_once_its_client_gave_up() {
+        for (port, driver) in [(7027, false), (7040, true)] {
+            let ended = client_gives_up_a_sent_write(port, false, driver).await;
+            assert_eq!(ended.unwrap(), Value::Okay);
+        }
+    }
+
+    /// The same write, when the node answers it with an error after the client gave up
+    /// every request: the caller of the write gets the error of the node. If the task of the
+    /// caller sent the write, it takes the error of its attempt to the driver, which ends
+    /// the request as that attempt ended.
+    #[tokio::test]
+    async fn a_write_that_reached_its_node_gets_its_error_once_its_client_gave_up() {
+        for (port, driver) in [(7031, false), (7041, true)] {
+            let ended = client_gives_up_a_sent_write(port, true, driver).await;
+            let error = ended.unwrap_err().to_string();
+            assert!(error.contains("the node of the test fails"), "{error}");
+        }
+    }
+
+    /// The same write, when the driver sent it and its own caller gives it up, as one whose
+    /// deadline passed does. Nobody waits for it, so the driver does not wait for its reply.
+    /// If its answer is read, it is not the one of a request that was not sent: the node got
+    /// the write.
+    ///
+    /// The write goes through the driver because the test routes it by the address of its
+    /// node (`by_the_address_of`), and the test checks that it did: after the first poll of
+    /// its caller no connection was handed the write, which waits in the queue of the driver.
+    /// A write that is routed by its key leaves from the task of its caller instead, with no
+    /// driver that could end it before its reply:
+    /// `a_write_that_left_from_the_task_of_its_caller_gets_its_reply_once_given_up`.
+    #[tokio::test]
+    async fn a_write_that_reached_its_node_is_not_answered_as_not_sent_once_given_up() {
+        let node = new_node(7030);
+        let mut connection = client_of(7030).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // The node gets the write and keeps its reply.
+        node.silent.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let setting = mark
+            .clone()
+            .scope(connection.route_command(&set, by_the_address_of(7030)));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // The caller left the write with the driver: no connection was handed it yet.
+        assert!(!node.was_handed("SET key value"));
+        wait_until(|| node.got("SET key value")).await;
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        mark.abandon();
+        node.silent.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+        assert!(!error.contains("was not sent"), "{error}");
+    }
+
+    /// The same write, when its own caller gave it up and its client gives up every request
+    /// after that, as when the deadline of a request passes while its client is being
+    /// closed. Nobody waits for the write: the driver does not wait for its reply either.
+    ///
+    /// As in the test above, the write goes through the driver because the test routes it by
+    /// the address of its node, and the test checks that no connection was handed the write
+    /// by the first poll of its caller.
+    #[tokio::test]
+    async fn a_write_that_its_caller_gave_up_gets_no_reply_once_its_client_gave_up() {
+        let node = new_node(7034);
+        let mut connection = client_of(7034).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // The node gets the write and keeps its reply.
+        node.silent.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let setting = mark
+            .clone()
+            .scope(connection.route_command(&set, by_the_address_of(7034)));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // The caller left the write with the driver: no connection was handed it yet.
+        assert!(!node.was_handed("SET key value"));
+        wait_until(|| node.got("SET key value")).await;
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        mark.abandon();
+        requests.abandon_all();
+        node.silent.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+        assert!(!error.contains("was not sent"), "{error}");
+    }
+
+    /// Sends a `SET` that is routed by its key to a new node at `port`, which gets the write
+    /// and keeps its answer, and checks that the write left from the task of its caller
+    /// (`ClusterConnection::route_on_fast_path`): the first poll of the caller handed it to
+    /// the connection of the node. A test runs its tasks on one thread, so neither the
+    /// driver nor any other task had a turn during that poll. The caller of the write gives
+    /// it up once the node got it, its client gives up every request after that if
+    /// `client_gives_up_too`, and then the node answers, with an error if `node_fails`.
+    /// Returns how the write ends.
+    async fn give_up_a_fast_path_write(
+        port: u16,
+        node_fails: bool,
+        client_gives_up_too: bool,
+    ) -> RedisResult<Value> {
+        let node = new_node(port);
+        let mut connection = client_of(port).await;
+        node.fails.store(node_fails, Ordering::SeqCst);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // The node gets the write and keeps its answer.
+        node.silent.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let setting = mark
+            .clone()
+            .scope(set.query_async::<_, Value>(&mut connection));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // The caller itself handed the write to the connection: no other task ran yet.
+        assert!(node.was_handed("SET key value"));
+        wait_until(|| node.got("SET key value")).await;
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        mark.abandon();
+        if client_gives_up_too {
+            requests.abandon_all();
+        }
+        node.silent.store(false, Ordering::SeqCst);
+
+        let ended = setting.await;
+        // Nothing sent the write again meanwhile.
+        assert_eq!(node.times_handed("SET key value"), 1);
+        ended
+    }
+
+    /// A write that is routed by its key leaves from the task of its caller while the
+    /// connection of its node is at hand, without the driver. The node got it, and its own
+    /// caller gives it up, as one whose deadline passed does. No driver holds the request, so
+    /// nothing ends it before its reply, as the driver does in
+    /// `a_write_that_reached_its_node_is_not_answered_as_not_sent_once_given_up`: the
+    /// connection wrote it, and a connection answers what it wrote with what the node
+    /// answers. The write ends with the reply of the node, so it is never answered as a
+    /// request that was not sent. It is the same if its client gives up every request after
+    /// its caller gave it up.
+    #[tokio::test]
+    async fn a_write_that_left_from_the_task_of_its_caller_gets_its_reply_once_given_up() {
+        // The node answers, and only the caller of the write gave it up.
+        let ended = give_up_a_fast_path_write(7036, false, false).await;
+        assert_eq!(ended.unwrap(), Value::Okay);
+        // The node answers, and the client gave up every request too.
+        let ended = give_up_a_fast_path_write(7037, false, true).await;
+        assert_eq!(ended.unwrap(), Value::Okay);
+    }
+
+    /// The same write, when the node answers it with an error. The task of the caller takes
+    /// the error of its attempt to the driver, as it does with every error, and the driver
+    /// finds the request given up. It does not answer it as a request that was not sent: the
+    /// node got the write. It is the same if its client gives up every request after its
+    /// caller gave it up: a request that its own caller gave up does not end as its attempt
+    /// ends.
+    #[tokio::test]
+    async fn a_failed_write_that_left_from_the_task_of_its_caller_is_not_answered_as_not_sent() {
+        // The node fails. Only the caller of the write gave it up, or its client did too.
+        for (port, client_gives_up_too) in [(7038, false), (7042, true)] {
+            let ended = give_up_a_fast_path_write(port, true, client_gives_up_too).await;
+            let error = ended.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+            let error = error.to_string();
+            assert!(
+                error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+                "{error}"
+            );
+            assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+            assert!(!error.contains("was not sent"), "{error}");
+        }
+    }
+
+    /// A write that is routed by its key leaves from the task of its caller: the caller
+    /// itself hands it to the connection of its node, and the test checks that it did. The
+    /// socket takes nothing, so the connection holds the write, and the caller gives it up.
+    /// The connection does not write it when the socket takes more, as when the driver is
+    /// the one that hands a write over: the write is answered as one that was not sent, and
+    /// what the caller sends next reaches the node without it.
+    #[tokio::test]
+    async fn a_write_handed_from_the_task_of_its_caller_is_not_written_once_given_up() {
+        let node = new_node(7039);
+        let mut connection = client_of(7039).await;
+        let connections = node.connections();
+
+        // The socket takes nothing for now.
+        node.stalled.store(true, Ordering::SeqCst);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let mut connection_of_the_write = connection.clone();
+        let setting = mark
+            .clone()
+            .scope(set.query_async::<_, Value>(&mut connection_of_the_write));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // A test runs its tasks on one thread, so no other task ran since the caller was
+        // polled: the caller itself handed the write to the connection.
+        assert!(node.was_handed("SET key value") && !node.got("SET key value"));
+        // The other tasks have their turns: the connection holds the write, not written.
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!node.got("SET key value"));
+        mark.abandon();
+        node.stalled.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        assert!(
+            error.to_string().contains(crate::ABANDONED_REQUEST_ERROR),
+            "{error}"
+        );
+        // What the caller sends next reaches the node, and the write never does.
+        let mut get = cmd("GET");
+        get.arg("key");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(node.got("GET key"));
+        assert!(!node.got("SET key value"));
+        assert_eq!(node.times_handed("SET key value"), 1);
+        // The read went through the connection that held the write: the node has no other.
+        assert_eq!(node.connections(), connections);
+    }
+
+    /// A node answers its part of a write with `MOVED` after the client of the write gave
+    /// up every request. The part is not sent again, to that node or to the one that the
+    /// slot moved to: the write ends with the answer of a request that was sent.
+    #[tokio::test]
+    async fn a_write_that_a_node_redirects_is_not_sent_again_once_its_client_gave_up() {
+        let (first, second) = new_nodes(7032, 7033);
+        let mut connection = client_that_sends_again(7032).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // The first node gets its part and keeps the redirect that answers it.
+        *first.redirects.lock().unwrap() = Some((crate::types::ServerErrorKind::Moved, 7033));
+        first.silent.store(true, Ordering::SeqCst);
+        // `bar` is in a slot of the first node, and `foo` in a slot of the second.
+        let mut mset = cmd("MSET");
+        mset.arg("bar").arg("second").arg("foo").arg("second");
+        let setting = mark
+            .clone()
+            .scope(mset.query_async::<_, Value>(&mut connection));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        wait_until(|| first.got("MSET bar second") && second.got("MSET foo second")).await;
+
+        requests.abandon_all();
+        first.silent.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err().to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        // The driver had its turns: nothing of the part is handed to a connection again.
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(first.times_handed("MSET bar second"), 1);
+        assert!(!second.was_handed("MSET bar second"));
+    }
+
+    /// A node answers a write with `TRYAGAIN`, and the driver waits to send the write again.
+    /// The client of the write gives up every request meanwhile, as a client that is being
+    /// closed does. The write is not handed to a connection again, and it is not answered
+    /// as one that was not sent: the node got it once. The answer is the same if the client
+    /// gives up before the driver has the answer of the node.
+    #[tokio::test]
+    async fn a_write_that_waits_to_be_sent_again_is_not_sent_once_its_client_gave_up() {
+        let node = new_node(7035);
+        let mut connection = client_that_sends_again(7035).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        node.tries_again.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        let setting = mark
+            .clone()
+            .scope(set.query_async::<_, Value>(&mut connection));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        // The write is routed by its key: the task of its caller made its first attempt.
+        assert!(node.was_handed("SET key value"));
+        wait_until(|| node.got("SET key value")).await;
+        // The driver has its turns: it gets the answer of the node, from the task of the
+        // caller if that task made the first attempt, and waits, for more than a second, to
+        // send the write again.
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        requests.abandon_all();
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+        assert!(!error.contains("was not sent"), "{error}");
+        assert_eq!(node.times_handed("SET key value"), 1);
+    }
+
+    /// A write of two slots, one of each node. The first node gets its part and answers it.
+    /// The socket of the second node takes nothing, so its connection holds the other part.
+    /// The client gives up every request, as a client that is being closed does, and the
+    /// second node takes more: its part is not written, and the write is not answered as
+    /// one that was not sent, because the first node got its part.
+    #[tokio::test]
+    async fn a_write_with_one_part_sent_and_one_not_is_not_answered_as_not_sent() {
+        let (first, second) = new_nodes(7028, 7029);
+        let mut connection = client_of(7028).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        second.stalled.store(true, Ordering::SeqCst);
+        // `bar` is in a slot of the first node, and `foo` in a slot of the second.
+        let mut mset = cmd("MSET");
+        mset.arg("bar").arg("second").arg("foo").arg("second");
+        let setting = mark
+            .clone()
+            .scope(mset.query_async::<_, Value>(&mut connection));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        wait_until(|| first.got("MSET bar second") && second.was_handed("MSET foo second")).await;
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+
+        requests.abandon_all();
+        second.stalled.store(false, Ordering::SeqCst);
+
+        let error = setting.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+        assert!(first.got("MSET bar second") && !second.got("MSET foo second"));
+    }
+
+    /// Hands a `SET` to the connection of `node`, whose socket takes nothing, as the request
+    /// `mark` of a caller, and ends that request as the clock of a client ends one that
+    /// takes too long: it stops waiting for the reply. `notice` runs right before that,
+    /// once the connection holds the write, for a caller that gives the request up first.
+    /// The task of the caller hands the write over, or the driver does if
+    /// `through_the_driver` (`send_to_the_node_at`), and the first poll of the caller tells
+    /// which.
+    async fn cut_a_write_that_a_connection_holds(
+        node: &Arc<Node>,
+        connection: &ClusterConnection<OverMemory>,
+        mark: &RequestMark,
+        through_the_driver: bool,
+        notice: impl FnOnce(),
+    ) {
+        node.stalled.store(true, Ordering::SeqCst);
+        let port = node.port;
+        let mut connection = connection.clone();
+        mark.clone()
+            .scope(async {
+                let mut set = cmd("SET");
+                set.arg("key").arg("second");
+                let setting = send_to_the_node_at(port, &mut connection, &set, through_the_driver);
+                tokio::pin!(setting);
+                assert!(futures::poll!(setting.as_mut()).is_pending());
+                // Only the caller ran so far: it handed the write over, or left it to the
+                // driver.
+                assert_eq!(node.was_handed("SET key second"), !through_the_driver);
+                wait_until(|| node.was_handed("SET key second")).await;
+                assert!(!node.got("SET key second"));
+                notice();
+                // The request ends here, with the write still held by the connection.
+            })
+            .await;
+    }
+
+    /// Lets the socket of `node` take more, sends a read after the write that a connection
+    /// held, and tells whether the write reached the socket. The read goes to the same
+    /// connection, behind the write, so once it is answered the connection is done with the
+    /// write, one way or the other: `connections` is how many connections the node had
+    /// when the test began, and it has no other now.
+    async fn the_write_goes_out_when_the_socket_takes_more(
+        node: &Arc<Node>,
+        connection: &mut ClusterConnection<OverMemory>,
+        connections: usize,
+    ) -> bool {
+        node.stalled.store(false, Ordering::SeqCst);
+        let mut get = cmd("GET");
+        get.arg("key");
+        assert_eq!(
+            get.query_async::<_, Value>(connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(node.got("GET key"));
+        assert_eq!(node.connections(), connections);
+        node.got("SET key second")
+    }
+
+    /// The clock of a client cuts a write that was already handed to the connection of its
+    /// node, which has not written it, and the owner of the request forgets it, as it does
+    /// for every request that ends. The request is over, so the write is not written when
+    /// the socket takes more: nobody waits for it, and its caller was told that it timed
+    /// out. It is so for a write that the task of its caller handed to the connection, and
+    /// for one that the driver handed to it (`driver`).
+    #[tokio::test]
+    async fn a_write_held_by_a_connection_is_not_written_once_its_request_was_cut() {
+        for (port, driver) in [(7006, false), (7043, true)] {
+            let node = new_node(port);
+            let mut connection = client_of(port).await;
+            let connections = node.connections();
+            let requests = AbandonedRequests::new();
+            let mark = RequestMark::new(&requests, 1);
+
+            cut_a_write_that_a_connection_holds(&node, &connection, &mark, driver, || ()).await;
+            requests.forget(1);
+
+            assert!(
+                !the_write_goes_out_when_the_socket_takes_more(&node, &mut connection, connections)
+                    .await
+            );
+        }
+    }
+
+    /// The same, for a write that its caller gave up before the clock of the client cut it:
+    /// the notice of the caller is forgotten when the request ends, and the write still is
+    /// not written afterwards.
+    #[tokio::test]
+    async fn a_write_held_by_a_connection_is_not_written_once_given_up_and_cut() {
+        for (port, driver) in [(7007, false), (7044, true)] {
+            let node = new_node(port);
+            let mut connection = client_of(port).await;
+            let connections = node.connections();
+            let requests = AbandonedRequests::new();
+            let mark = RequestMark::new(&requests, 1);
+
+            let notice = || mark.abandon();
+            cut_a_write_that_a_connection_holds(&node, &connection, &mark, driver, notice).await;
+            requests.forget(1);
+            assert!(requests.is_empty());
+
+            assert!(
+                !the_write_goes_out_when_the_socket_takes_more(&node, &mut connection, connections)
+                    .await
+            );
+        }
+    }
+
+    /// The same, for a request that is dropped before it is done: what runs it stopped
+    /// polling it, as a runtime that shuts down does. Nobody gave it up and no clock cut
+    /// it. A request that is dropped is over as one that is done is, so the write that the
+    /// connection holds is not written when the socket takes more.
+    /// `a_write_that_waits_for_the_socket_is_written_when_the_socket_takes_it` is the same
+    /// write while its request lasts.
+    #[tokio::test]
+    async fn a_write_held_by_a_connection_is_not_written_once_its_request_was_dropped() {
+        for (port, driver) in [(7026, false), (7046, true)] {
+            let node = new_node(port);
+            let mut connection = client_of(port).await;
+            let connections = node.connections();
+            let requests = AbandonedRequests::new();
+            let mark = RequestMark::new(&requests, 1);
+
+            node.stalled.store(true, Ordering::SeqCst);
+            let mut set = cmd("SET");
+            set.arg("key").arg("second");
+            let mut writer = connection.clone();
+            {
+                let sending = send_to_the_node_at(port, &mut writer, &set, driver);
+                let setting = mark.clone().scope(sending);
+                tokio::pin!(setting);
+                assert!(futures::poll!(setting.as_mut()).is_pending());
+                // Only the caller ran so far: it handed the write over, or left it to the
+                // driver.
+                assert_eq!(node.was_handed("SET key second"), !driver);
+                wait_until(|| node.was_handed("SET key second")).await;
+                assert!(!node.got("SET key second"));
+                // The request is dropped here, not done, with the write held by the
+                // connection.
+            }
+            requests.forget(1);
+
+            assert!(
+                !the_write_goes_out_when_the_socket_takes_more(&node, &mut connection, connections)
+                    .await
+            );
+        }
+    }
+
+    /// A command that is sent to every primary with partial results stops waiting at its
+    /// deadline, and reports a node that has not answered as timed out. The request ends
+    /// well, nobody gave it up, and the connection of that node still holds the command. It
+    /// is not written when the socket takes more: its caller was told that the node timed
+    /// out. Keeping the notice of a caller after its request ended would not be enough
+    /// here: there is no notice.
+    #[tokio::test]
+    async fn a_write_with_partial_results_is_not_written_to_a_node_given_as_timed_out() {
+        let node = new_node(7008);
+        let mut connection = client_of(7008).await;
+        let connections = node.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        node.stalled.store(true, Ordering::SeqCst);
+        let mut set = cmd("SET");
+        set.arg("key").arg("second").set_allow_partial_results(true);
+        let to_every_primary = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        let mut connection_of_the_write = connection.clone();
+        let result = mark
+            .clone()
+            .scope(connection_of_the_write.route_command_with_fan_out_deadline(
+                Arc::new(set),
+                to_every_primary,
+                Some(deadline),
+            ))
+            .await
+            .unwrap();
+        let entries = match result {
+            Value::Map(entries) => entries,
+            other => panic!("partial results are a map: {other:?}"),
+        };
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            matches!(&entries[0].1, Value::ServerError(_)),
+            "the node did not answer: {entries:?}"
+        );
+        assert!(node.was_handed("SET key second") && !node.got("SET key second"));
+        // Nobody gave the request up, and its owner forgets it as it does every request.
+        assert!(requests.is_empty());
+        requests.forget(1);
+
+        assert!(
+            !the_write_goes_out_when_the_socket_takes_more(&node, &mut connection, connections)
+                .await
+        );
+    }
+
+    /// A write of two slots, each on a node of its own, while the socket of neither node
+    /// takes anything: the connection of each node holds its part. The caller gives the
+    /// write up, and then the socket of the second node takes more. Its connection answers
+    /// the part it held as one that was given up, which ends the whole request, and the
+    /// owner of the request forgets it. The connection of the first node still holds its
+    /// part, and it is not written when that socket takes more.
+    #[tokio::test]
+    async fn a_part_held_for_one_node_is_not_written_once_another_node_ended_its_request() {
+        let (first, second) = new_nodes(7009, 7010);
+        let mut connection = client_of(7009).await;
+        let connections = first.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        first.stalled.store(true, Ordering::SeqCst);
+        second.stalled.store(true, Ordering::SeqCst);
+        // `bar` is in a slot of the first node, and `foo` in a slot of the second.
+        let mut mset = cmd("MSET");
+        mset.arg("bar").arg("second").arg("foo").arg("second");
+        let mut connection_of_the_write = connection.clone();
+        let setting = mark
+            .clone()
+            .scope(mset.query_async::<_, Value>(&mut connection_of_the_write));
+        tokio::pin!(setting);
+        assert!(futures::poll!(setting.as_mut()).is_pending());
+        wait_until(|| first.was_handed("MSET bar second") && second.was_handed("MSET foo second"))
+            .await;
+
+        mark.abandon();
+        second.stalled.store(false, Ordering::SeqCst);
+        let error = setting.await.unwrap_err();
+        assert!(
+            error.to_string().contains(crate::ABANDONED_REQUEST_ERROR),
+            "{error}"
+        );
+        assert!(!second.got("MSET foo second"));
+        requests.forget(1);
+        assert!(first.was_handed("MSET bar second") && !first.got("MSET bar second"));
+
+        // What the caller sends next to the first node reaches it, and the part never does.
+        first.stalled.store(false, Ordering::SeqCst);
+        let mut get = cmd("GET");
+        get.arg("bar");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(first.got("GET bar"));
+        assert_eq!(first.connections(), connections);
+        assert!(!first.got("MSET bar second"));
+    }
+
+    /// The clock of a client cuts a write that goes to every primary, without partial
+    /// results. The driver made a request of its own for the node, under the mark of the
+    /// request of the caller, and the connection of the node holds it. It is not written
+    /// when the socket takes more: the end of the request reaches the requests that the
+    /// driver made for it, and not only the one that the caller handed to the driver.
+    #[tokio::test]
+    async fn a_write_to_every_primary_is_not_written_once_its_request_was_cut() {
+        let node = new_node(7011);
+        let mut connection = client_of(7011).await;
+        let connections = node.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        node.stalled.store(true, Ordering::SeqCst);
+        let mut connection_of_the_write = connection.clone();
+        mark.clone()
+            .scope(async {
+                let mut set = cmd("SET");
+                set.arg("key").arg("second");
+                let to_every_primary =
+                    RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+                let setting = connection_of_the_write.route_command(&set, to_every_primary);
+                tokio::pin!(setting);
+                assert!(futures::poll!(setting.as_mut()).is_pending());
+                wait_until(|| node.was_handed("SET key second")).await;
+                assert!(!node.got("SET key second"));
+            })
+            .await;
+        requests.forget(1);
+
+        assert!(
+            !the_write_goes_out_when_the_socket_takes_more(&node, &mut connection, connections)
+                .await
+        );
+    }
+
+    /// Sends `command` to every primary of a cluster of two nodes under `response_policy`,
+    /// as a request of a caller, while the socket of the first node takes nothing and the
+    /// second node answers at once. The request ends with the answer of the second node,
+    /// nobody having given it up, and its owner forgets it. Returns the result of the
+    /// request and whether the part that the connection of the first node held was written
+    /// once its socket took more.
+    async fn a_part_is_written_after_another_node_ended_the_request(
+        ports: (u16, u16),
+        command: &Cmd,
+        response_policy: ResponsePolicy,
+        the_second_node_fails: bool,
+    ) -> (RedisResult<Value>, bool) {
+        let (first, second) = new_nodes(ports.0, ports.1);
+        let mut connection = client_of(ports.0).await;
+        let connections = first.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        let part = commands_in(&command.get_packed_command())
+            .remove(0)
+            .join(" ");
+
+        first.stalled.store(true, Ordering::SeqCst);
+        second.fails.store(the_second_node_fails, Ordering::SeqCst);
+        let to_every_primary =
+            RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, Some(response_policy)));
+        let mut connection_of_the_command = connection.clone();
+        let result = mark
+            .clone()
+            .scope(connection_of_the_command.route_command(command, to_every_primary))
+            .await;
+        assert!(second.got(&part));
+        assert!(first.was_handed(&part) && !first.got(&part));
+        assert!(requests.is_empty());
+        requests.forget(1);
+
+        // What the caller sends next to the first node reaches it, behind the part.
+        first.stalled.store(false, Ordering::SeqCst);
+        let mut get = cmd("GET");
+        get.arg("bar");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(first.got("GET bar"));
+        assert_eq!(first.connections(), connections);
+        (result, first.got(&part))
+    }
+
+    /// A command that is done with the first node that answers well. Once a node did, the
+    /// request is over and nobody waits for the others: the part that the connection of
+    /// another node still holds is not written. This is so by decision. A part that the
+    /// driver had not handed to a connection was dropped already; one that a connection
+    /// held used to be written when its socket took more.
+    #[tokio::test]
+    async fn a_part_held_for_a_node_is_not_written_once_another_node_was_enough() {
+        let mut kill = cmd("SCRIPT");
+        kill.arg("KILL");
+        let (result, written) = a_part_is_written_after_another_node_ended_the_request(
+            (7012, 7013),
+            &kill,
+            ResponsePolicy::OneSucceeded,
+            false,
+        )
+        .await;
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert!(!written);
+    }
+
+    /// A command that every node has to answer well fails with the first node that does
+    /// not. The request is over then, and the part that the connection of another node
+    /// still holds is not written: its caller was told that the command failed. This is
+    /// so by decision, as above.
+    #[tokio::test]
+    async fn a_part_held_for_a_node_is_not_written_once_another_node_failed_the_request() {
+        let flush = cmd("FLUSHALL");
+        let (result, written) = a_part_is_written_after_another_node_ended_the_request(
+            (7014, 7015),
+            &flush,
+            ResponsePolicy::AllSucceeded,
+            true,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("the node of the test fails"),
+            "{error}"
+        );
+        assert!(!written);
+    }
+
+    /// Sends a write of two slots to a cluster of two nodes as a request of a caller, while
+    /// the first node answers its part with `redirect` to the second node, whose socket takes
+    /// nothing. The driver sends that part again, to the second node, whose connection holds
+    /// it. The clock of the client cuts the request there, and the owner of the request
+    /// forgets it: only the connection can stop the part then. The socket of the second node
+    /// takes more. Returns whether anything of the part that was sent again reached it.
+    async fn a_part_sent_again_after_a_redirect_is_written_once_its_request_was_cut(
+        ports: (u16, u16),
+        redirect: crate::types::ServerErrorKind,
+    ) -> bool {
+        let (first, second) = new_nodes(ports.0, ports.1);
+        let mut connection = client_that_sends_again(ports.0).await;
+        let connections = second.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        *first.redirects.lock().unwrap() = Some((redirect, ports.1));
+        second.stalled.store(true, Ordering::SeqCst);
+        let mut connection_of_the_write = connection.clone();
+        mark.clone()
+            .scope(async {
+                // `bar` is in a slot of the first node, and `foo` in a slot of the second.
+                let mut mset = cmd("MSET");
+                mset.arg("bar").arg("second").arg("foo").arg("second");
+                let setting = mset.query_async::<_, Value>(&mut connection_of_the_write);
+                tokio::pin!(setting);
+                assert!(futures::poll!(setting.as_mut()).is_pending());
+                // The first node answers its part with the redirect, and the driver hands
+                // the part to the connection of the second node. After `MOVED` it rebuilds
+                // its slots first, which takes as long as that node takes to answer.
+                wait_for(|| second.was_handed("MSET bar second")).await;
+                assert!(first.got("MSET bar second"));
+                // The request ends here, with the part held by that connection.
+            })
+            .await;
+        requests.forget(1);
+        assert!(!second.got("MSET bar second") && !second.got("ASKING"));
+
+        // The second node takes more, and what the caller sends next to that node reaches
+        // it behind the part.
+        *first.redirects.lock().unwrap() = None;
+        second.stalled.store(false, Ordering::SeqCst);
+        let mut get = cmd("GET");
+        get.arg("foo");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(second.got("GET foo"));
+        assert_eq!(second.connections(), connections);
+        second.got("MSET bar second") || second.got("ASKING")
+    }
+
+    /// A node answers a part of a write with `MOVED`, and the driver sends the part again to
+    /// the node that the slot moved to. The request is over before that node takes it: the
+    /// part is not written. A part that is sent again is sent under the mark of its request,
+    /// as it was the first time.
+    #[tokio::test]
+    async fn a_part_sent_again_after_moved_is_not_written_once_its_request_was_cut() {
+        assert!(
+            !a_part_sent_again_after_a_redirect_is_written_once_its_request_was_cut(
+                (7016, 7017),
+                crate::types::ServerErrorKind::Moved,
+            )
+            .await
+        );
+    }
+
+    /// The same, for a part that a node answers with `ASK`. The driver sends it again as a
+    /// client does, `ASKING` in front of the part in one write, and neither is written to
+    /// the node that the slot migrates to.
+    #[tokio::test]
+    async fn a_part_sent_again_after_ask_is_not_written_once_its_request_was_cut() {
+        assert!(
+            !a_part_sent_again_after_a_redirect_is_written_once_its_request_was_cut(
+                (7018, 7019),
+                crate::types::ServerErrorKind::Ask,
+            )
+            .await
+        );
+    }
+
+    /// The same redirect, when the request lasts: the part that the driver sends again is
+    /// written to the node it was redirected to. Without this, the two tests above could
+    /// pass because the driver never sent the part again.
+    #[tokio::test]
+    async fn a_part_sent_again_after_moved_is_written_while_its_request_lasts() {
+        let (first, second) = new_nodes(7020, 7021);
+        let mut connection = client_that_sends_again(7020).await;
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        *first.redirects.lock().unwrap() = Some((crate::types::ServerErrorKind::Moved, 7021));
+        let mut mset = cmd("MSET");
+        mset.arg("bar").arg("second").arg("foo").arg("second");
+        let result = mark
+            .clone()
+            .scope(mset.query_async::<_, Value>(&mut connection))
+            .await;
+        requests.forget(1);
+
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert!(first.got("MSET bar second") && second.got("MSET bar second"));
+        assert!(second.got("MSET foo second"));
+    }
+
+    /// The node of a part of a write closed its connection, and the driver finds out when it
+    /// hands the part to it: it reconnects to the node and sends the part again. The socket
+    /// of the node takes nothing meanwhile, and the clock of the client cuts the request. The
+    /// part is not written when the socket takes more, on the new connection or on any other.
+    #[tokio::test]
+    async fn a_part_sent_again_after_reconnecting_is_not_written_once_its_request_was_cut() {
+        let (first, second) = new_nodes(7022, 7023);
+        let mut connection = client_that_sends_again(7022).await;
+        let connections = second.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        // What a closed connection is handed fails without being sent, and the driver sends
+        // that again after it reconnected.
+        close_the_connections_of(&second).await;
+        second.stalled.store(true, Ordering::SeqCst);
+        let mut connection_of_the_write = connection.clone();
+        mark.clone()
+            .scope(async {
+                // `bar` is in a slot of the first node, and `foo` in a slot of the second.
+                let mut mset = cmd("MSET");
+                mset.arg("bar").arg("second").arg("foo").arg("second");
+                let setting = mset.query_async::<_, Value>(&mut connection_of_the_write);
+                tokio::pin!(setting);
+                assert!(futures::poll!(setting.as_mut()).is_pending());
+                // The connection that was closed was handed the part, and the driver opens
+                // another to the node.
+                wait_for(|| {
+                    second.was_handed("MSET foo second") && second.connections() > connections
+                })
+                .await;
+                // The request ends here, and the second node has taken nothing.
+            })
+            .await;
+        requests.forget(1);
+        assert!(first.got("MSET bar second"));
+        assert!(!second.got("MSET foo second"));
+
+        // The second node takes more: the driver hands the part to the new connection, if it
+        // had not, and what the caller sends next to that node reaches it behind the part.
+        second.stalled.store(false, Ordering::SeqCst);
+        wait_for(|| second.times_handed("MSET foo second") >= 2).await;
+        let opened = second.connections();
+        let mut get = cmd("GET");
+        get.arg("foo");
+        assert_eq!(
+            get.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Nil
+        );
+        assert!(second.got("GET foo"));
+        assert_eq!(second.connections(), opened);
+        assert!(!second.got("MSET foo second"));
+    }
+
+    /// The same, when the request lasts: the part that the driver sends again after it
+    /// reconnected is written. Without this, the test above could pass because the driver
+    /// never sent the part again.
+    #[tokio::test]
+    async fn a_part_sent_again_after_reconnecting_is_written_while_its_request_lasts() {
+        let (first, second) = new_nodes(7024, 7025);
+        let mut connection = client_that_sends_again(7024).await;
+        let connections = second.connections();
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+
+        close_the_connections_of(&second).await;
+        let mut mset = cmd("MSET");
+        mset.arg("bar").arg("second").arg("foo").arg("second");
+        let result = mark
+            .clone()
+            .scope(mset.query_async::<_, Value>(&mut connection))
+            .await;
+        requests.forget(1);
+
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert!(first.got("MSET bar second") && second.got("MSET foo second"));
+        assert_eq!(second.times_handed("MSET foo second"), 2);
+        assert!(second.connections() > connections);
+    }
+
+    /// A client that is created inside a request, as a lazy client is by its first request,
+    /// is not part of that request: its caller giving the request up does not stop it.
+    #[tokio::test]
+    async fn a_cluster_client_created_inside_a_request_that_is_given_up_is_created() {
+        let node = new_node(7003);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        let mut connection = mark.clone().scope(client_of(7003)).await;
+
+        assert!(node.got("CLUSTER SLOTS"));
+        let mut set = cmd("SET");
+        set.arg("key").arg("value");
+        assert_eq!(
+            set.query_async::<_, Value>(&mut connection).await.unwrap(),
+            Value::Okay
+        );
+        assert!(node.got("SET key value"));
+    }
+
+    /// The connections that a client opens while it serves a request are not part of the
+    /// request either: they are set up and checked whoever gave what up meanwhile.
+    #[tokio::test]
+    async fn a_connection_opened_while_a_request_is_served_is_not_part_of_the_request() {
+        let node = new_node(7004);
+        let requests = AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        let address = ReadyToDialAddress::new("127.0.0.1:7004".to_owned());
+        let params = ClusterParams::default_for_test(None);
+        let opened = mark
+            .clone()
+            .scope(super::connections_logic::get_or_create_conn::<OverMemory>(
+                &address,
+                None,
+                &params,
+                RefreshConnectionType::AllConnections,
+                GlideConnectionOptions::default(),
+            ))
+            .await;
+
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(node.got("PING"));
+    }
+
+    /// Many writes, each given up by its caller at some point of its way while the client
+    /// and its connections work on several threads, and each followed by a read of two slots,
+    /// which leaves from the task of its caller, without the driver, unless that task finds
+    /// no connection at hand. A write that reaches the socket reaches it before that read.
+    ///
+    /// Each write is routed by its key, so it leaves from the task of its caller as the read
+    /// does, or, if `through_the_driver`, by the address of the node, so the driver sends it
+    /// (`by_the_address_of`).
+    async fn writes_given_up_and_the_reads_that_follow(port: u16, through_the_driver: bool) {
+        const ROUNDS: u64 = 3000;
+        const AT_ONCE: u64 = 100;
+        let node = new_node(port);
+        let connection = client_of(port).await;
+        let requests = AbandonedRequests::new();
+
+        for first in (0..ROUNDS).step_by(AT_ONCE as usize) {
+            let mut rounds = Vec::new();
+            for round in first..first + AT_ONCE {
+                let mut connection = connection.clone();
+                let mark = RequestMark::new(&requests, round);
+                rounds.push(tokio::spawn(async move {
+                    let key = format!("key-{round}");
+                    let writer = {
+                        let mut connection = connection.clone();
+                        let key = key.clone();
+                        let route = through_the_driver.then(|| by_the_address_of(port));
+                        tokio::spawn(mark.clone().scope(async move {
+                            let mut set = cmd("SET");
+                            set.arg(&key).arg("value");
+                            let _ = match route {
+                                Some(route) => connection.route_command(&set, route).await,
+                                None => set.query_async::<_, Value>(&mut connection).await,
+                            };
+                        }))
+                    };
+                    // The caller gives the write up a little later each round, and then reads.
+                    for _ in 0..(round % 5) {
+                        tokio::task::yield_now().await;
+                    }
+                    mark.abandon();
+                    let mut mget = cmd("MGET");
+                    mget.arg(&key).arg(format!("other-{round}"));
+                    mget.query_async::<_, Value>(&mut connection).await.unwrap();
+                    writer.await.unwrap();
+                }));
+            }
+            for round in rounds {
+                round.await.unwrap();
+            }
+        }
+
+        // Where each command reached the socket, by its name and its first key.
+        let written = node.written.lock().unwrap().clone();
+        let mut position: HashMap<String, usize> = HashMap::new();
+        for (at, command) in written.iter().enumerate() {
+            let name_and_key: Vec<&str> = command.split(' ').take(2).collect();
+            position.entry(name_and_key.join(" ")).or_insert(at);
+        }
+        let mut writes_that_went_out = 0;
+        for round in 0..ROUNDS {
+            let read_at = position[&format!("MGET key-{round}")];
+            if let Some(written_at) = position.get(&format!("SET key-{round}")) {
+                writes_that_went_out += 1;
+                assert!(
+                    *written_at < read_at,
+                    "the write of key-{round} went out after the read that followed it"
+                );
+            }
+        }
+        // Both happen, or the test proves nothing: some writes went out before their caller
+        // gave them up, and some did not go out.
+        assert!(writes_that_went_out > 0, "no write went out");
+        assert!(writes_that_went_out < ROUNDS, "every write went out");
+    }
+
+    /// The writes leave from the task of their caller, as the reads do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_given_up_is_never_written_after_the_read_that_its_caller_sends_next() {
+        writes_given_up_and_the_reads_that_follow(7005, false).await;
+    }
+
+    /// The driver sends the writes, and the reads leave from the task of their caller: a
+    /// write that the driver or a connection still holds when its caller gives it up is not
+    /// written behind the read, which did not wait for its turn in the driver.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_given_up_that_the_driver_sends_is_never_written_after_the_next_read() {
+        writes_given_up_and_the_reads_that_follow(7047, true).await;
     }
 }

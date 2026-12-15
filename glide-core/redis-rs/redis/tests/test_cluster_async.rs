@@ -7010,6 +7010,916 @@ mod cluster_async {
         );
     }
 
+    // A request that its caller gave up (`RequestMark::abandon`) is not written any more. In
+    // the tests below the mock has the same two primaries as above: `bar` is in a slot of
+    // port 6379 and `foo` in a slot of port 6380. The mock does as a connection does where it
+    // writes: it does not hand a request that was given up to the handler. A request is
+    // whatever its caller runs inside `RequestMark::scope`.
+
+    /// What reached the nodes: the port and the command, with its arguments.
+    type Arrivals = Arc<std::sync::Mutex<Vec<(u16, String)>>>;
+
+    fn record_arrival(arrivals: &Arrivals, received_cmd: &[u8], port: u16) {
+        let Ok(Value::Array(arguments)) = parse_redis_value(received_cmd) else {
+            panic!("not a command: {:?}", from_utf8(received_cmd));
+        };
+        let words: Vec<String> = arguments
+            .into_iter()
+            .map(|argument| match argument {
+                Value::BulkString(word) => String::from_utf8_lossy(&word).into_owned(),
+                other => panic!("unexpected argument: {other:?}"),
+            })
+            .collect();
+        arrivals.lock().unwrap().push((port, words.join(" ")));
+    }
+
+    /// How many times the command that starts with `command` reached the node at `port`.
+    fn arrivals_of(arrivals: &Arrivals, port: u16, command: &str) -> usize {
+        arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(arrived_at, arrived)| *arrived_at == port && arrived.starts_with(command))
+            .count()
+    }
+
+    /// Lets the other tasks of the runtime run until `done`.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the condition was not reached");
+    }
+
+    /// How many connections the mock `name` has opened, and how many times it was asked for
+    /// the slots: neither changes if the client does not reconnect or refresh its slots.
+    fn connections_and_slot_queries(name: &str, arrivals: &Arrivals) -> (usize, usize) {
+        let mut connections = 0;
+        modify_mock_connection_behavior(name, |behavior| {
+            connections = behavior
+                .connection_id_provider
+                .load(std::sync::atomic::Ordering::SeqCst);
+        });
+        let slot_queries = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, arrived)| arrived.starts_with("CLUSTER SLOTS"))
+            .count();
+        (connections, slot_queries)
+    }
+
+    fn assert_is_rejection(error: &RedisError) {
+        assert_eq!(error.kind(), ErrorKind::ClientError, "{error}");
+        assert!(
+            error.to_string().contains(redis::ABANDONED_REQUEST_ERROR),
+            "{error}"
+        );
+        assert!(!error.is_connection_dropped(), "{error}");
+    }
+
+    /// The wait before a retry in the tests below, in milliseconds.
+    const RETRY_WAIT: u64 = 300;
+
+    /// A client of the mock `name` whose callers await each reply, and that waits
+    /// `RETRY_WAIT` before it retries.
+    fn client_that_waits_before_a_retry(name: &str) -> redis::cluster::ClusterClientBuilder {
+        ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .caller_awaits_each_reply(true)
+            .min_retry_wait(RETRY_WAIT)
+            .max_retry_wait(RETRY_WAIT + 1)
+    }
+
+    /// Answers the startup of a client and records whatever else arrives. Returns `Ok` for a
+    /// command that the caller of this function has to answer.
+    fn record_after_startup(
+        name: &str,
+        arrivals: &Arrivals,
+        received_cmd: &[u8],
+        port: u16,
+    ) -> Result<(), RedisResult<Value>> {
+        if is_command(received_cmd, "CLUSTER") {
+            record_arrival(arrivals, received_cmd, port);
+        }
+        respond_startup_two_nodes(name, received_cmd)?;
+        record_arrival(arrivals, received_cmd, port);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_given_up_in_the_queue_of_the_driver_is_never_sent() {
+        let name = "test_async_cluster_a_write_given_up_in_the_queue_of_the_driver_is_never_sent";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                if is_command(received_cmd, "MGET") {
+                    return Err(Ok(mget_reply(received_cmd, port)));
+                }
+                Err(Ok(Value::Okay))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let (set_result, mget_result) = runtime.block_on(async {
+            let mut set_connection = connection.clone();
+            // By address, so that the write goes through the driver: a write routed by its key
+            // leaves from this task at its first poll (the single-node fast path).
+            let mut setting = Box::pin(mark.clone().scope(set_connection.route_command(
+                &set,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                    host: name.to_string(),
+                    port: 6379,
+                }),
+            )));
+            // Polled once: the write is in the queue of the driver, which has not run yet.
+            assert!(futures::poll!(setting.as_mut()).is_pending());
+            // Its caller gives it up, and reads.
+            mark.abandon();
+            let mget_result = mget.query_async::<_, Vec<String>>(&mut connection).await;
+            (setting.await, mget_result)
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        assert_is_rejection(&set_result.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 0, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_given_up_while_it_waits_to_be_retried_is_not_sent_again() {
+        let name =
+            "test_async_cluster_a_write_given_up_while_it_waits_to_be_retried_is_not_sent_again";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                if is_command(received_cmd, "MGET") {
+                    return Err(Ok(mget_reply(received_cmd, port)));
+                }
+                // The node asks to try the write again later, every time.
+                Err(parse_redis_value(b"-TRYAGAIN please retry\r\n"))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let (set_result, mget_result) = runtime.block_on(async {
+            let mut set_connection = connection.clone();
+            let mut setting = Box::pin(
+                mark.clone()
+                    .scope(set.query_async::<_, Value>(&mut set_connection)),
+            );
+            assert!(futures::poll!(setting.as_mut()).is_pending());
+            // The first attempt reaches the node, and the write waits to be retried.
+            until(|| arrivals_of(&arrivals, 6379, "SET") == 1).await;
+            mark.abandon();
+            let mget_result = mget.query_async::<_, Vec<String>>(&mut connection).await;
+            let set_result = setting.await;
+            // Long enough for a retry to have gone out.
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+            (set_result, mget_result)
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        assert_is_rejection(&set_result.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 1, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    /// What the handler of a mock saw of each `SET`: the task that sent it, and the id of the
+    /// mark of the request that the task was working for. A mock connection runs its handler
+    /// in the task that sends the command.
+    type SentSets = Arc<std::sync::Mutex<Vec<(Option<tokio::task::Id>, Option<u64>)>>>;
+
+    fn record_set(sets: &SentSets, received_cmd: &[u8]) {
+        if from_utf8(received_cmd).is_ok_and(|text| text.contains("\r\nSET\r\n")) {
+            sets.lock().unwrap().push((
+                tokio::task::try_id(),
+                redis::RequestMark::of_this_task().map(|mark| mark.id()),
+            ));
+        }
+    }
+
+    /// A write routed by its key to a node whose connection is at hand is sent from the task
+    /// of its caller, without the driver (the single-node fast path). The connection gets it
+    /// under the mark of the request, as it does from the driver.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_for_one_node_leaves_from_the_task_of_its_caller_under_its_mark() {
+        let name =
+            "test_async_cluster_a_write_for_one_node_leaves_from_the_task_of_its_caller_under_its_mark";
+        let arrivals = Arrivals::default();
+        let sets = SentSets::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            let sets = sets.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                record_set(&sets, received_cmd);
+                Err(Ok(Value::Okay))
+            }
+        });
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+
+        let (caller, set_result) = runtime.block_on(async move {
+            tokio::spawn(mark.scope(async move {
+                let result = set.query_async::<_, Value>(&mut connection).await;
+                (tokio::task::id(), result)
+            }))
+            .await
+            .expect("the task of the caller panicked")
+        });
+
+        assert_eq!(set_result, Ok(Value::Okay));
+        assert_eq!(*sets.lock().unwrap(), vec![(Some(caller), Some(1))]);
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 1, "{arrivals:?}");
+    }
+
+    /// A write that its caller gave up before it left the task of the caller is not sent from
+    /// there either: the connection does not write it, as when the driver hands it over.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_for_one_node_given_up_before_it_leaves_its_caller_is_never_sent()
+    {
+        let name =
+            "test_async_cluster_a_write_for_one_node_given_up_before_it_leaves_its_caller_is_never_sent";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                Err(Ok(Value::Okay))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+
+        mark.abandon();
+        let set_result = runtime.block_on(
+            mark.clone()
+                .scope(set.query_async::<_, Value>(&mut connection)),
+        );
+
+        assert_is_rejection(&set_result.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 0, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    /// A write whose first attempt, made from the task of its caller, failed with an error
+    /// that is retried goes on in the driver. The driver sends it again under the mark of the
+    /// request, and once its caller gives it up it is not sent again.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_for_one_node_is_retried_under_its_mark_until_it_is_given_up() {
+        let name =
+            "test_async_cluster_a_write_for_one_node_is_retried_under_its_mark_until_it_is_given_up";
+        let arrivals = Arrivals::default();
+        let sets = SentSets::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            let sets = sets.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                record_set(&sets, received_cmd);
+                // The node asks to try the write again later, every time.
+                Err(parse_redis_value(b"-TRYAGAIN please retry\r\n"))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+
+        let (caller, set_result) = runtime.block_on(async {
+            let writing = tokio::spawn(mark.clone().scope(async move {
+                let result = set.query_async::<_, Value>(&mut connection).await;
+                (tokio::task::id(), result)
+            }));
+            // The first attempt leaves from the task of the caller; the driver makes the
+            // second one after `RETRY_WAIT`.
+            for _ in 0..500 {
+                if sets.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            mark.abandon();
+            let outcome = writing.await.expect("the task of the caller panicked");
+            // Long enough for another retry to have gone out.
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+            outcome
+        });
+
+        assert_is_rejection(&set_result.unwrap_err());
+        let sets = sets.lock().unwrap();
+        assert_eq!(sets.len(), 2, "{sets:?}");
+        assert_eq!(sets[0], (Some(caller), Some(1)), "{sets:?}");
+        assert!(
+            sets[1].0.is_some() && sets[1].0 != Some(caller),
+            "the retry must be sent by the task of the driver: {sets:?} (caller {caller:?})"
+        );
+        assert_eq!(
+            sets[1].1,
+            Some(1),
+            "the retry must go under the mark: {sets:?}"
+        );
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 2, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    /// A handler for a multi-slot write: the node at port 6380 takes its part, and the node
+    /// at port 6379 asks to try its part again later, every time.
+    fn retried_at_port_6379(
+        name: &'static str,
+        arrivals: &Arrivals,
+    ) -> impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static {
+        let arrivals = arrivals.clone();
+        move |received_cmd: &[u8], port| {
+            record_after_startup(name, &arrivals, received_cmd, port)?;
+            if is_command(received_cmd, "MGET") {
+                return Err(Ok(mget_reply(received_cmd, port)));
+            }
+            if port == 6379 {
+                return Err(parse_redis_value(b"-TRYAGAIN please retry\r\n"));
+            }
+            Err(Ok(Value::Okay))
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_part_of_a_multi_slot_write_given_up_is_not_sent_again() {
+        let name = "test_async_cluster_a_part_of_a_multi_slot_write_given_up_is_not_sent_again";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            client_that_waits_before_a_retry(name),
+            name,
+            retried_at_port_6379(name, &arrivals),
+        );
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut mset = cmd("MSET");
+        mset.arg("foo").arg("new").arg("bar").arg("new");
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let (mset_result, mget_result) = runtime.block_on(async {
+            let mut mset_connection = connection.clone();
+            let mut setting = Box::pin(
+                mark.clone()
+                    .scope(mset.query_async::<_, Value>(&mut mset_connection)),
+            );
+            assert!(futures::poll!(setting.as_mut()).is_pending());
+            // Each node got its part, and the part of port 6379 waits to be retried.
+            until(|| {
+                arrivals_of(&arrivals, 6379, "MSET") == 1
+                    && arrivals_of(&arrivals, 6380, "MSET") == 1
+            })
+            .await;
+            mark.abandon();
+            let mget_result = mget.query_async::<_, Vec<String>>(&mut connection).await;
+            let mset_result = setting.await;
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+            (mset_result, mget_result)
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        assert_is_rejection(&mset_result.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "MSET"), 1, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "MSET"), 1, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_caller_that_drops_a_marked_multi_slot_write_gives_it_up() {
+        let name = "test_async_cluster_a_caller_that_drops_a_marked_multi_slot_write_gives_it_up";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            client_that_waits_before_a_retry(name),
+            name,
+            retried_at_port_6379(name, &arrivals),
+        );
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut mset = cmd("MSET");
+        mset.arg("foo").arg("new").arg("bar").arg("new");
+
+        runtime.block_on(async {
+            let mut mset_connection = connection.clone();
+            let mut setting = Box::pin(
+                mark.clone()
+                    .scope(mset.query_async::<_, Value>(&mut mset_connection)),
+            );
+            assert!(futures::poll!(setting.as_mut()).is_pending());
+            until(|| {
+                arrivals_of(&arrivals, 6379, "MSET") == 1
+                    && arrivals_of(&arrivals, 6380, "MSET") == 1
+            })
+            .await;
+            assert!(!mark.is_abandoned());
+            // The caller stops waiting, as when its own deadline passes.
+            drop(setting);
+            assert!(mark.is_abandoned());
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+        });
+
+        assert_eq!(arrivals_of(&arrivals, 6379, "MSET"), 1, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "MSET"), 1, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_request_that_ends_is_not_given_up() {
+        let name = "test_async_cluster_a_request_that_ends_is_not_given_up";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                Err(Ok(Value::Okay))
+            }
+        });
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+        let mut pipeline = redis::pipe();
+        pipeline
+            .cmd("SET")
+            .arg("foo")
+            .arg("new")
+            .cmd("SET")
+            .arg("bar")
+            .arg("new");
+
+        runtime.block_on(mark.clone().scope(async {
+            set.query_async::<_, Value>(&mut connection).await.unwrap();
+            connection
+                .route_pipeline(&pipeline, 0, 2, None, None)
+                .await
+                .unwrap();
+        }));
+
+        assert!(!mark.is_abandoned());
+        assert_eq!(requests.count(), 0);
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET bar"), 2, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "SET foo"), 1, "{arrivals:?}");
+    }
+
+    /// A non-atomic batch of two writes, one for each node, whose commands are retried when
+    /// a node asks for it.
+    fn batch_of_two_writes() -> (redis::Pipeline, PipelineRetryStrategy) {
+        let mut pipeline = redis::pipe();
+        pipeline
+            .cmd("SET")
+            .arg("foo")
+            .arg("new")
+            .cmd("SET")
+            .arg("bar")
+            .arg("new");
+        (pipeline, PipelineRetryStrategy::new(true, false))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_batch_given_up_in_the_queue_of_the_driver_is_never_sent() {
+        let name = "test_async_cluster_a_batch_given_up_in_the_queue_of_the_driver_is_never_sent";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                if is_command(received_cmd, "MGET") {
+                    return Err(Ok(mget_reply(received_cmd, port)));
+                }
+                Err(Ok(Value::Okay))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let (pipeline, retry_strategy) = batch_of_two_writes();
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let (batch_result, mget_result) = runtime.block_on(async {
+            let mut batch_connection = connection.clone();
+            let mut sending = Box::pin(mark.clone().scope(batch_connection.route_pipeline(
+                &pipeline,
+                0,
+                2,
+                None,
+                Some(retry_strategy),
+            )));
+            assert!(futures::poll!(sending.as_mut()).is_pending());
+            mark.abandon();
+            let mget_result = mget.query_async::<_, Vec<String>>(&mut connection).await;
+            (sending.await, mget_result)
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        assert_is_rejection(&batch_result.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET"), 0, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "SET"), 0, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_part_of_a_batch_given_up_is_not_sent_again() {
+        let name = "test_async_cluster_a_part_of_a_batch_given_up_is_not_sent_again";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            client_that_waits_before_a_retry(name),
+            name,
+            retried_at_port_6379(name, &arrivals),
+        );
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let (pipeline, retry_strategy) = batch_of_two_writes();
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let mget_result = runtime.block_on(async {
+            let mut batch_connection = connection.clone();
+            let mut sending = Box::pin(mark.clone().scope(batch_connection.route_pipeline(
+                &pipeline,
+                0,
+                2,
+                None,
+                Some(retry_strategy),
+            )));
+            assert!(futures::poll!(sending.as_mut()).is_pending());
+            // Each node got its write, and the one of port 6379 waits to be retried.
+            until(|| {
+                arrivals_of(&arrivals, 6379, "SET bar") == 1
+                    && arrivals_of(&arrivals, 6380, "SET foo") == 1
+            })
+            .await;
+            mark.abandon();
+            let mget_result = mget.query_async::<_, Vec<String>>(&mut connection).await;
+            // The batch ends, with whatever each of its commands got.
+            let _ = sending.await;
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+            mget_result
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        assert_eq!(arrivals_of(&arrivals, 6379, "SET bar"), 1, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "SET foo"), 1, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_part_of_a_batch_given_up_while_its_node_reconnects_is_not_sent_again() {
+        let name =
+            "test_async_cluster_a_part_of_a_batch_given_up_while_its_node_reconnects_is_not_sent_again";
+        let arrivals = Arrivals::default();
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            let mark = mark.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                if is_command(received_cmd, "MGET") {
+                    return Err(Ok(mget_reply(received_cmd, port)));
+                }
+                if port == 6379 && arrivals_of(&arrivals, 6379, "SET bar") == 1 {
+                    // The connection of port 6379 fails before the write is sent, so the
+                    // driver holds the part to send it again once the node is reconnected.
+                    // Right then the caller of the batch, on another thread, gives it up.
+                    mark.abandon();
+                    return Err(Err(RedisError::from((
+                        ErrorKind::FatalSendError,
+                        "mock connection failure",
+                    ))));
+                }
+                Err(Ok(Value::Okay))
+            }
+        });
+
+        let (pipeline, retry_strategy) = batch_of_two_writes();
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+
+        let mget_result = runtime.block_on(async {
+            let _ = mark
+                .clone()
+                .scope(connection.route_pipeline(&pipeline, 0, 2, None, Some(retry_strategy)))
+                .await;
+            // Long enough for the part to have gone out again.
+            tokio::time::sleep(Duration::from_millis(2 * RETRY_WAIT)).await;
+            mget.query_async::<_, Vec<String>>(&mut connection).await
+        });
+
+        assert_eq!(mget_result.unwrap(), vec!["foo-6380", "bar-6379"]);
+        // Wherever the driver would have sent the part again, it did not.
+        let sent =
+            arrivals_of(&arrivals, 6379, "SET bar") + arrivals_of(&arrivals, 6380, "SET bar");
+        assert_eq!(sent, 1, "{arrivals:?}");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_request_of_several_commands_given_up_between_two_sends_no_more() {
+        let name =
+            "test_async_cluster_a_request_of_several_commands_given_up_between_two_sends_no_more";
+        let arrivals = Arrivals::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(client_that_waits_before_a_retry(name), name, {
+            let arrivals = arrivals.clone();
+            move |received_cmd: &[u8], port| {
+                record_after_startup(name, &arrivals, received_cmd, port)?;
+                if is_command(received_cmd, "EVALSHA") {
+                    return Err(parse_redis_value(b"-NOSCRIPT No matching script\r\n"));
+                }
+                Err(Ok(Value::Okay))
+            }
+        });
+        let before = connections_and_slot_queries(name, &arrivals);
+
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+
+        // As a script does: it is called by its hash, and if the node does not know it, it
+        // is loaded and called again. The three commands are one request of the caller.
+        let (first, second, third) = runtime.block_on(mark.clone().scope(async {
+            let mut call = cmd("EVALSHA");
+            call.arg("hash").arg(1).arg("bar");
+            let first = call.query_async::<_, Value>(&mut connection).await;
+            // The caller gives the request up before the next command.
+            mark.abandon();
+            let mut load = cmd("SCRIPT");
+            load.arg("LOAD").arg("return 1");
+            let second = load.query_async::<_, Value>(&mut connection).await;
+            let third = call.query_async::<_, Value>(&mut connection).await;
+            (first, second, third)
+        }));
+
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::NoScriptError);
+        assert_is_rejection(&second.unwrap_err());
+        assert_is_rejection(&third.unwrap_err());
+        assert_eq!(arrivals_of(&arrivals, 6379, "EVALSHA"), 1, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6379, "SCRIPT"), 0, "{arrivals:?}");
+        assert_eq!(arrivals_of(&arrivals, 6380, "SCRIPT"), 0, "{arrivals:?}");
+        assert_eq!(connections_and_slot_queries(name, &arrivals), before);
+    }
+
+    /// A binding that lets a caller give a request up says, for whatever it sends that may
+    /// have an effect, whether it is part of a request of a caller (`RequestMark::scope`)
+    /// or work of the client for itself (`RequestMark::outside_of_a_request`). A request
+    /// that reaches the cluster connection with neither said is one that lost its mark on
+    /// the way, or that the binding forgot: a debug build counts it, so that the tests of a
+    /// binding can ask for zero.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_debug_build_counts_the_requests_that_run_in_no_scope() {
+        let name = "test_async_cluster_a_debug_build_counts_the_requests_that_run_in_no_scope";
+        let handler = move |received_cmd: &[u8], port| {
+            respond_startup_two_nodes(name, received_cmd)?;
+            if is_command(received_cmd, "MGET") {
+                return Err(Ok(mget_reply(received_cmd, port)));
+            }
+            Err(Ok(Value::Okay))
+        };
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .caller_awaits_each_reply(true),
+            name,
+            handler,
+        );
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        let mut set = cmd("SET");
+        set.arg("bar").arg("new");
+        let mut publish = cmd("PUBLISH");
+        publish.arg("channel").arg("news");
+        let mut get = cmd("GET");
+        get.arg("bar");
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar");
+        let mut batch = redis::pipe();
+        batch.cmd("GET").arg("foo").cmd("SET").arg("bar").arg("new");
+        let mut batch_of_reads = redis::pipe();
+        batch_of_reads.cmd("GET").arg("foo").cmd("GET").arg("bar");
+
+        runtime.block_on(async {
+            assert_eq!(connection.requests_in_no_scope(), 0);
+            // As part of a request of a caller, nothing counts.
+            mark.clone()
+                .scope(async {
+                    set.query_async::<_, Value>(&mut connection).await.unwrap();
+                    publish
+                        .query_async::<_, Value>(&mut connection)
+                        .await
+                        .unwrap();
+                    connection
+                        .route_pipeline(&batch, 0, 2, None, None)
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(connection.requests_in_no_scope(), 0);
+            // As work of the client for itself, nothing counts either.
+            redis::RequestMark::outside_of_a_request(async {
+                set.query_async::<_, Value>(&mut connection).await.unwrap();
+                publish
+                    .query_async::<_, Value>(&mut connection)
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(connection.requests_in_no_scope(), 0);
+            // A plain read of keys needs neither.
+            get.query_async::<_, Value>(&mut connection).await.unwrap();
+            mget.query_async::<_, Vec<String>>(&mut connection)
+                .await
+                .unwrap();
+            connection
+                .route_pipeline(&batch_of_reads, 0, 2, None, None)
+                .await
+                .unwrap();
+            assert_eq!(connection.requests_in_no_scope(), 0);
+            // Whatever else, in no scope, counts: a write, a command with an effect that
+            // writes no key, and a batch with a write.
+            set.query_async::<_, Value>(&mut connection).await.unwrap();
+            assert_eq!(connection.requests_in_no_scope(), 1);
+            publish
+                .query_async::<_, Value>(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(connection.requests_in_no_scope(), 2);
+            connection
+                .route_pipeline(&batch, 0, 2, None, None)
+                .await
+                .unwrap();
+            assert_eq!(connection.requests_in_no_scope(), 3);
+        });
+
+        // A client whose binding makes no such promise counts nothing.
+        let other = "test_async_cluster_a_debug_build_counts_the_requests_that_run_in_no_scope_2";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(other, move |received_cmd: &[u8], _| {
+            respond_startup_two_nodes(other, received_cmd)?;
+            Err(Ok(Value::Okay))
+        });
+        runtime.block_on(async {
+            set.query_async::<_, Value>(&mut connection).await.unwrap();
+            assert_eq!(connection.requests_in_no_scope(), 0);
+        });
+    }
+
+    /// What a client does to itself, such as changing the user of its connections, is not
+    /// part of a request of a caller: it is done whole, also if it is asked for inside a
+    /// request that its caller gave up.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_an_operation_of_the_client_is_not_part_of_a_request() {
+        let name = "test_async_cluster_an_operation_of_the_client_is_not_part_of_a_request";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .caller_awaits_each_reply(true),
+            name,
+            move |received_cmd: &[u8], _| {
+                respond_startup_two_nodes(name, received_cmd)?;
+                Err(Ok(Value::Okay))
+            },
+        );
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        let (updated, username) = runtime.block_on(mark.clone().scope(async {
+            let updated = connection
+                .update_connection_username(Some("someone".to_string()))
+                .await;
+            (updated, connection.get_username().await)
+        }));
+
+        assert_eq!(updated.unwrap(), Value::Okay);
+        assert_eq!(
+            username.unwrap(),
+            Value::SimpleString("someone".to_string())
+        );
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_with_username_and_password() {
@@ -10777,6 +11687,264 @@ mod cluster_async {
             sender.is_some() && sender != Some(caller),
             "a request issued during recovery must be sent by the event loop task"
         );
+    }
+
+    /// A write that waits in the recovery queue of the event loop and is given up there is not
+    /// sent when the recovery ends: its caller gets the answer of a request that was not sent.
+    /// A write that waits there and is not given up is sent then. While the event loop
+    /// recovers (here: `RefreshingSlots`, held open by a blocked CLUSTER SLOTS, as in
+    /// `test_async_cluster_fast_path_stands_down_during_recovery`), every request waits
+    /// there, the ones of the single-node fast path and of the direct multi-slot `MGET` too.
+    /// The client is one whose calls are awaited by their caller: out of a recovery its
+    /// multi-slot `MGET` leaves from the task of its caller, which a control `MGET` shows
+    /// before the recovery begins. Issued during the recovery it waits in that queue too: one
+    /// that is not given up is sent and answered when the recovery ends, and one that is given
+    /// up there is not sent at all.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_a_write_given_up_in_the_recovery_queue_is_not_sent() {
+        let name = "a_write_given_up_in_the_recovery_queue";
+        let moved_fired = Arc::new(AtomicBool::new(false));
+        let refresh_blocked = Arc::new(AtomicBool::new(false));
+        let release_refresh = Arc::new(AtomicBool::new(false));
+        // Each SET that reached the node: (its value, whether the refresh was released by then).
+        let sets: Recorded<Vec<(&'static str, bool)>> = Default::default();
+        // Each part of a multi-slot MGET that reached the node: (the MGET it is of, whether the
+        // refresh was released by then).
+        let mgets: Recorded<Vec<(&'static str, bool)>> = Default::default();
+        // The task that sent each part of the control MGET, which is issued before the recovery.
+        let control_senders: Recorded<Vec<SenderTask>> = Default::default();
+
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let moved_fired = moved_fired.clone();
+            let refresh_blocked = refresh_blocked.clone();
+            let release_refresh = release_refresh.clone();
+            let sets = sets.clone();
+            let mgets = mgets.clone();
+            let control_senders = control_senders.clone();
+            Arc::new(move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"PING")
+                    || contains_slice(cmd, b"SETNAME")
+                    || contains_slice(cmd, b"READONLY")
+                {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    if moved_fired.load(Ordering::SeqCst) {
+                        // Hold the slot refresh (and so the event loop's recovery) open until
+                        // the test releases it.
+                        refresh_blocked.store(true, Ordering::SeqCst);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while !release_refresh.load(Ordering::SeqCst)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    return Err(Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec().into()),
+                            Value::Int(6379),
+                        ]),
+                    ])])));
+                }
+                if contains_slice(cmd, b"control") {
+                    control_senders.lock().unwrap().push(tokio::task::try_id());
+                    return Err(Ok(Value::Array(vec![Value::BulkString(
+                        b"value".to_vec().into(),
+                    )])));
+                }
+                if contains_slice(cmd, b"MGET") {
+                    let mget = if contains_slice(cmd, b"given_up") {
+                        "given_up"
+                    } else {
+                        "kept"
+                    };
+                    mgets
+                        .lock()
+                        .unwrap()
+                        .push((mget, release_refresh.load(Ordering::SeqCst)));
+                    return Err(Ok(Value::Array(vec![Value::BulkString(
+                        b"value".to_vec().into(),
+                    )])));
+                }
+                if contains_slice(cmd, b"\r\nSET\r\n") {
+                    let value = if contains_slice(cmd, b"given_up") {
+                        "given_up"
+                    } else {
+                        "kept"
+                    };
+                    sets.lock()
+                        .unwrap()
+                        .push((value, release_refresh.load(Ordering::SeqCst)));
+                    return Err(Ok(Value::Okay));
+                }
+                if contains_slice(cmd, b"trigger") && !moved_fired.swap(true, Ordering::SeqCst) {
+                    // Non-circular MOVED: the event loop refreshes slots (RefreshingSlots).
+                    return Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6380\r\n", get_slot(b"trigger")).as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(b"1".to_vec().into())))
+            })
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(5)
+            .caller_awaits_each_reply(true)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+
+        let requests = redis::AbandonedRequests::new();
+        let given_up = redis::RequestMark::new(&requests, 1);
+        let kept = redis::RequestMark::new(&requests, 2);
+        let mut given_up_set = cmd("SET");
+        given_up_set.arg("key").arg("given_up");
+        let mut kept_set = cmd("SET");
+        kept_set.arg("key").arg("kept");
+        // Two keys of two slots each: commands that the direct multi-slot MGET would send.
+        let given_up_read = redis::RequestMark::new(&requests, 3);
+        let mut given_up_mget = cmd("MGET");
+        given_up_mget.arg("{foo}given_up").arg("{bar}given_up");
+        let mut kept_mget = cmd("MGET");
+        kept_mget.arg("{foo}kept").arg("{bar}kept");
+
+        let (trigger, given_up_result, kept_result, sets_during_the_recovery) =
+            runtime.block_on(async {
+                // Control, before the recovery: this client sends a multi-slot MGET from the
+                // task of its caller. So what keeps the same kind of command waiting below is
+                // the recovery.
+                let (control_caller, control_result) = tokio::spawn({
+                    let mut connection = connection.clone();
+                    async move {
+                        let result = cmd("MGET")
+                            .arg("{foo}control")
+                            .arg("{bar}control")
+                            .query_async::<_, Vec<String>>(&mut connection)
+                            .await;
+                        (tokio::task::id(), result)
+                    }
+                })
+                .await
+                .expect("task panicked");
+                assert_eq!(control_result, Ok(vec!["value".to_string(); 2]));
+                assert_eq!(
+                    *control_senders.lock().unwrap(),
+                    vec![Some(control_caller); 2],
+                    "out of a recovery the multi-slot MGET leaves from the task of its caller"
+                );
+
+                let trigger = tokio::spawn({
+                    let mut connection = connection.clone();
+                    async move {
+                        cmd("GET")
+                            .arg("trigger")
+                            .query_async::<_, Option<i32>>(&mut connection)
+                            .await
+                    }
+                });
+                let wait_for_refresh = async {
+                    while !refresh_blocked.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), wait_for_refresh)
+                    .await
+                    .expect("the MOVED reply should start a slot refresh");
+                // The refresh task is spawned just before the event loop enters `Recover`.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let mut given_up_connection = connection.clone();
+                let mut kept_connection = connection.clone();
+                let mut given_up_write = Box::pin(
+                    given_up
+                        .clone()
+                        .scope(given_up_set.query_async::<_, Value>(&mut given_up_connection)),
+                );
+                let mut kept_write = Box::pin(
+                    kept.clone()
+                        .scope(kept_set.query_async::<_, Value>(&mut kept_connection)),
+                );
+                let mut mget_connection = connection.clone();
+                let mut given_up_mget_read = Box::pin(
+                    given_up_read
+                        .clone()
+                        .scope(given_up_mget.query_async::<_, Value>(&mut mget_connection)),
+                );
+                let mut kept_mget_connection = connection.clone();
+                let mut kept_mget_read =
+                    Box::pin(kept_mget.query_async::<_, Vec<String>>(&mut kept_mget_connection));
+                // Polled once each: the four requests are with the event loop, which recovers.
+                assert!(futures::poll!(given_up_write.as_mut()).is_pending());
+                assert!(futures::poll!(kept_write.as_mut()).is_pending());
+                assert!(futures::poll!(given_up_mget_read.as_mut()).is_pending());
+                assert!(futures::poll!(kept_mget_read.as_mut()).is_pending());
+                // Give a (wrong) send time to happen while the refresh is still blocked.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let sets_during_the_recovery = sets.lock().unwrap().clone();
+                assert!(
+                    mgets.lock().unwrap().is_empty(),
+                    "a multi-slot MGET was sent while the event loop recovers"
+                );
+
+                // The callers of one write and of the MGET give them up while they wait, and
+                // the recovery ends.
+                given_up.abandon();
+                given_up_read.abandon();
+                release_refresh.store(true, Ordering::SeqCst);
+
+                let given_up_result = tokio::time::timeout(Duration::from_secs(10), given_up_write)
+                    .await
+                    .expect("the write that was given up got no answer");
+                let kept_result = tokio::time::timeout(Duration::from_secs(10), kept_write)
+                    .await
+                    .expect("the write that was not given up got no answer");
+                let given_up_mget_result =
+                    tokio::time::timeout(Duration::from_secs(10), given_up_mget_read)
+                        .await
+                        .expect("the MGET that was given up got no answer");
+                assert_is_rejection(&given_up_mget_result.unwrap_err());
+                let kept_mget_result =
+                    tokio::time::timeout(Duration::from_secs(10), kept_mget_read)
+                        .await
+                        .expect("the MGET that was not given up got no answer");
+                assert_eq!(kept_mget_result, Ok(vec!["value".to_string(); 2]));
+                let trigger = tokio::time::timeout(Duration::from_secs(10), trigger)
+                    .await
+                    .expect("MOVED request timed out")
+                    .expect("task panicked");
+                (
+                    trigger,
+                    given_up_result,
+                    kept_result,
+                    sets_during_the_recovery,
+                )
+            });
+
+        assert_eq!(trigger, Ok(Some(1)));
+        assert!(
+            sets_during_the_recovery.is_empty(),
+            "a write was sent while the event loop recovers: {sets_during_the_recovery:?}"
+        );
+        assert_eq!(kept_result, Ok(Value::Okay));
+        assert_is_rejection(&given_up_result.unwrap_err());
+        // The write that was not given up is the only one that reached the node, after the
+        // recovery ended.
+        assert_eq!(*sets.lock().unwrap(), vec![("kept", true)]);
+        // No part of the MGET that was given up reached the node. The two parts of the one
+        // that was not given up reached it after the recovery ended.
+        assert_eq!(*mgets.lock().unwrap(), vec![("kept", true); 2]);
     }
 
     /// A fast-path attempt sent before recovery began whose error arrives during recovery is

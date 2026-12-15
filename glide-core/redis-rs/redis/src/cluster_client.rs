@@ -170,6 +170,11 @@ pub struct ClusterParams {
     /// to a request whose reply they have not received. See
     /// [`ClusterClientBuilder::caller_awaits_each_reply`].
     pub(crate) caller_awaits_each_reply: bool,
+    /// How many requests that may have an effect reached the client in no scope
+    /// (`RequestMark::runs_in_no_scope`) while its callers await each reply. In debug
+    /// builds only. See `ClusterConnection::requests_in_no_scope`.
+    #[cfg(debug_assertions)]
+    pub(crate) requests_in_no_scope: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "rdma")]
     pub(crate) rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Optional callback for resolving addresses before connection.
@@ -219,6 +224,8 @@ impl ClusterParams {
             server_assisted_cache: value.server_assisted_cache,
             search_coordinator: value.search_coordinator,
             caller_awaits_each_reply: value.caller_awaits_each_reply,
+            #[cfg(debug_assertions)]
+            requests_in_no_scope: Arc::default(),
             #[cfg(feature = "rdma")]
             rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
@@ -258,6 +265,8 @@ impl ClusterParams {
             server_assisted_cache: false,
             search_coordinator: false,
             caller_awaits_each_reply: false,
+            #[cfg(debug_assertions)]
+            requests_in_no_scope: Arc::default(),
             #[cfg(feature = "rdma")]
             rdma_fabric: None,
             address_resolver: None,

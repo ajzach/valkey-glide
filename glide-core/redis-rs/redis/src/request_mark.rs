@@ -19,6 +19,15 @@
 //! gave nothing up. The answer says so instead
 //! ([`RequestMark::rejection_by_what_was_written`]).
 //!
+//! How a request that was written whole ends, once its own caller gave it up, depends on who
+//! awaits its reply. A connection answers what it wrote with the reply of the server. So a
+//! request that the task of its caller sent itself ends with that reply: in a cluster, a
+//! command for one node whose connection was at hand
+//! (`ClusterConnection::route_on_fast_path`). The driver of a cluster connection does not
+//! wait for the reply of a request that its own caller gave up: a request that the driver
+//! sent, or whose first attempt came back to it with an error, ends with
+//! [`ABANDONED_AFTER_WRITING_ERROR`]. Neither says that the request was not sent.
+//!
 //! A part of a request is written when its connection queues it for the socket. A request
 //! that is given up is dropped if the client has not yet queued it for writing on a
 //! connection. What a connection already queued (up to 512 KiB) or handed to the socket is
@@ -62,6 +71,11 @@ pub const ABANDONED_REQUEST_ERROR: &str =
 /// every request, after a part of it was written. It does not say that the request was not
 /// sent. It says when the request ended, that what was written of it may have taken effect,
 /// and that the rest of it is not sent.
+///
+/// Not every request that was given up after it was written gets it. It answers what is not
+/// sent of such a request, and a request that the driver of a cluster connection holds when
+/// its caller gives it up. A request that the task of its caller sent whole itself ends with
+/// the reply of the server: see the text of the module.
 pub const ABANDONED_AFTER_WRITING_ERROR: &str =
     "it was given up, or its client was closed, after it was sent, whole or in part: \
      what was sent may have taken effect, and the rest is not sent";
