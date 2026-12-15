@@ -564,6 +564,10 @@ pub struct ClientShared {
     // Whether this client is in read-only mode (immutable).
     read_only: bool,
     search_coordinator: bool,
+    /// The requests of this client that their callers gave up, for a cluster client whose
+    /// callers await each reply; `None` for any other client, which runs no request under
+    /// a mark and stays as it was. See `Client::request_mark`.
+    abandoned_requests: Option<Arc<redis::AbandonedRequests>>,
     // TLS certificate material the live connection was built with. Scope
     // connections read it to inherit the parent's mTLS identity and trust roots.
     // A shared write-once cell because the connection is built after
@@ -2929,8 +2933,18 @@ impl Client {
         // Ungated: this AUTH is itself the pool-borrow reconcile's dispatch, so it
         // must not re-enter the borrow gate.
         let cmd_name = CmdName::of(&cmd);
-        self.send_command_ungated(&mut cmd, cmd_name, Some(routing))
-            .await
+        // The credentials of its connections are a matter of the client, not part of a
+        // request of a caller, also when a request finds a token to refresh on its way:
+        // the caller of that request must not leave nodes with the old credentials by
+        // giving the request up. This is the one command that a change of password, the
+        // refresh of a token and the borrow of a pooled client send; what they keep goes
+        // through an operation of the cluster client, which is never part of a request.
+        redis::RequestMark::outside_of_a_request(self.send_command_ungated(
+            &mut cmd,
+            cmd_name,
+            Some(routing),
+        ))
+        .await
     }
 
     /// Returns the username if one was configured during client creation. Otherwise, returns None.
@@ -3066,7 +3080,9 @@ impl PubSubCommandApplier for ClientWrapper {
         cmd: &'a mut Cmd,
         routing: Option<SingleNodeRoutingInfo>,
     ) -> Pin<Box<dyn Future<Output = RedisResult<Value>> + Send + 'a>> {
-        Box::pin(async move {
+        // The synchronizer of the subscriptions sends these for the client, from a task of
+        // its own: they are not part of a request of a caller.
+        Box::pin(redis::RequestMark::outside_of_a_request(async move {
             match self {
                 ClientWrapper::Standalone(client) => {
                     // For standalone mode, send unsubscribe commands to all nodes.
@@ -3094,7 +3110,94 @@ impl PubSubCommandApplier for ClientWrapper {
                     "Client not initialized",
                 ))),
             }
-        })
+        }))
+    }
+}
+
+/// What a request of a caller sends, to tell whether the caller can give the request up.
+pub enum RequestKind<'a> {
+    /// One command.
+    Command(&'a Cmd),
+    /// A batch: a pipeline or a transaction.
+    Batch(&'a redis::Pipeline),
+    /// A script, which the client may have to load before it calls it.
+    Script,
+}
+
+/// The notice of a caller that gives a request up. A binding whose calls can return before
+/// the reply arrives asks for the mark of each request (`request_mark`), runs the request
+/// under it (`as_request`), tells the client before it returns to a caller that stopped
+/// waiting (`abandon_request`), and tells it when the request is over (`forget_request`).
+/// What was not written of a request that was given up is then not sent.
+impl Client {
+    /// The mark to run the request `id` of a caller under, or `None` if the request runs
+    /// under no mark: the client is not a cluster client whose callers await each reply,
+    /// which stays as it was, or the request is a plain read of keys
+    /// (`redis::cluster_routing::only_reads_keys`), which changes nothing if it goes out
+    /// after its caller left. `id` must not be used again while the request may be on its
+    /// way.
+    pub fn request_mark(&self, id: u64, kind: RequestKind<'_>) -> Option<redis::RequestMark> {
+        let requests = self.abandoned_requests.as_ref()?;
+        let may_have_an_effect = match kind {
+            RequestKind::Command(cmd) => redis::cluster_routing::may_have_an_effect(cmd),
+            RequestKind::Batch(pipeline) => {
+                redis::cluster_routing::pipeline_may_have_an_effect(pipeline)
+            }
+            RequestKind::Script => true,
+        };
+        may_have_an_effect.then(|| redis::RequestMark::new(requests, id))
+    }
+
+    /// Runs `request` under `mark`, the one that `request_mark` gave for it: whatever
+    /// `request` sends through the client is part of that request of a caller, however many
+    /// commands it takes. With no mark it runs as it is.
+    pub fn as_request<F: Future>(
+        mark: Option<redis::RequestMark>,
+        request: F,
+    ) -> impl Future<Output = F::Output> {
+        match mark {
+            Some(mark) => futures::future::Either::Left(mark.scope(request)),
+            None => futures::future::Either::Right(request),
+        }
+    }
+
+    /// The caller of the request `id` stopped waiting for it. When this returns, what was
+    /// not written of the request will not be sent, so it cannot take effect after what
+    /// the caller does next. A binding calls it before it returns to that caller.
+    pub fn abandon_request(&self, id: u64) {
+        if let Some(requests) = &self.abandoned_requests {
+            requests.abandon(id);
+        }
+    }
+
+    /// The client is being closed: every request of it is given up, the ones on their way
+    /// and the ones that come later, for good. What was not written of them will not be
+    /// sent. A binding calls it before it loses the way to tell this client that one
+    /// request was given up (`abandon_request`), if the task of a request can outlive that:
+    /// the caller of such a request can still stop waiting for it, and nobody could tell.
+    pub fn abandon_every_request(&self) {
+        if let Some(requests) = &self.abandoned_requests {
+            requests.abandon_all();
+        }
+    }
+
+    /// The request `id` is over: nothing of it can be sent any more. A binding calls it for
+    /// every request that ends; while no request is given up it costs nothing.
+    pub fn forget_request(&self, id: u64) {
+        if let Some(requests) = &self.abandoned_requests {
+            requests.forget(id);
+        }
+    }
+
+    /// How many requests that may have an effect reached the cluster client with nobody
+    /// having said whether they are part of a request of a caller. Zero, unless some path
+    /// of a binding lost the mark of a request. In debug builds only, for tests.
+    #[cfg(debug_assertions)]
+    pub async fn requests_in_no_scope(&self) -> u64 {
+        match &*self.internal_client.read().await {
+            ClientWrapper::Cluster { client, .. } => client.requests_in_no_scope(),
+            _ => 0,
+        }
     }
 }
 
@@ -3442,12 +3545,12 @@ async fn create_cluster_client(
     if let Some(pubsub_subscriptions) = &request.pubsub_subscriptions
         && pubsub_subscriptions.contains_key(&redis::PubSubSubscriptionKind::Sharded)
     {
-        let info_res = con
-            .route_command(
-                redis::cmd("INFO").arg("SERVER"),
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-            )
-            .await?;
+        // Asked by the client for itself while it is created.
+        let info_res = redis::RequestMark::outside_of_a_request(con.route_command(
+            redis::cmd("INFO").arg("SERVER"),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        ))
+        .await?;
         let info_dict: InfoDict = FromRedisValue::from_redis_value(&info_res)?;
         match info_dict.get::<String>("redis_version") {
             Some(version) => match (Versioning::new(version), Versioning::new("7.0")) {
@@ -3915,6 +4018,9 @@ impl Client {
                     is_cluster: request.cluster_mode_enabled,
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
+                    abandoned_requests: (request.cluster_mode_enabled
+                        && request.caller_awaits_each_reply)
+                        .then(redis::AbandonedRequests::new),
                     cert_material: cert_material_cell.clone(),
                     address_resolver: request.address_resolver.clone(),
                     configures_cert_material: request_configures_cert_material(&request),
@@ -4152,6 +4258,12 @@ impl Client {
     /// UNSUBSCRIBE: callers must not subscribe on a pooled client (use the parent
     /// client's pub/sub API, which keeps dedicated connections).
     pub async fn reset_connection_state(&mut self, configured_db: u32) -> RedisResult<()> {
+        // Work of the client for itself, whoever gives it back.
+        redis::RequestMark::outside_of_a_request(self.reset_state_of_connections(configured_db))
+            .await
+    }
+
+    async fn reset_state_of_connections(&mut self, configured_db: u32) -> RedisResult<()> {
         if self.unresettable.load(Ordering::Acquire) {
             return Err(RedisError::from((
                 ErrorKind::ClientError,
@@ -4810,6 +4922,7 @@ impl Client {
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
+                abandoned_requests: None,
                 cert_material: Arc::default(),
                 address_resolver: None,
                 configures_cert_material: false,
@@ -4898,6 +5011,7 @@ pub fn create_test_glide_client() -> Client {
             is_cluster: false,
             read_only: false,
             search_coordinator: false,
+            abandoned_requests: None,
             cert_material: Arc::default(),
             address_resolver: None,
             configures_cert_material: false,
@@ -6092,6 +6206,7 @@ mod tests {
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
+                abandoned_requests: None,
                 cert_material: Arc::default(),
                 address_resolver: None,
                 configures_cert_material: false,
@@ -8077,5 +8192,899 @@ mod tests {
         {
             panic!("IAM with non-empty cluster name and region must be accepted");
         }
+    }
+}
+
+/// The notice of a caller that gives a request up, at the level of the client: which
+/// requests run under a mark, and what the client does for itself while it serves one.
+/// The cluster is one node faked with a listener in the test: no server is started.
+#[cfg(test)]
+mod abandon_notice_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    /// A node that owns every slot. It answers the handshake of a client, `CLUSTER SLOTS`,
+    /// a nil to `GET` and `OK` to the rest, and keeps what it got.
+    struct FakeNode {
+        port: u16,
+        got: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeNode {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let received = got.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let received = received.clone();
+                    let slots = slots.clone();
+                    std::thread::spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                received.lock().unwrap().push(words.join(" "));
+                                let reply = match words[0].to_ascii_uppercase().as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "CLUSTER" => slots.clone(),
+                                    "GET" => "$-1\r\n".to_string(),
+                                    "INFO" => {
+                                        let info = "# Server\r\nredis_version:7.2.4\r\n";
+                                        format!("${}\r\n{info}\r\n", info.len())
+                                    }
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, got }
+        }
+
+        /// How many times the node got the command that starts with `command`.
+        fn got(&self, command: &str) -> usize {
+            self.got
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|got| got.starts_with(command))
+                .count()
+        }
+
+        /// A client of the node, with or without the promise that its callers await each
+        /// reply, and connected now or when its first request comes.
+        async fn client(&self, caller_awaits_each_reply: bool, lazy_connect: bool) -> Client {
+            Client::new(self.request(caller_awaits_each_reply, lazy_connect), None)
+                .await
+                .unwrap_or_else(|error| panic!("no client of the fake node: {error}"))
+        }
+
+        /// What a client of the node is created from.
+        fn request(&self, caller_awaits_each_reply: bool, lazy_connect: bool) -> ConnectionRequest {
+            ConnectionRequest {
+                addresses: vec![NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: self.port,
+                    unix_socket_path: None,
+                }],
+                cluster_mode_enabled: true,
+                protocol: Some(redis::ProtocolVersion::RESP2),
+                request_timeout: Some(5_000),
+                caller_awaits_each_reply,
+                lazy_connect,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    fn set() -> Cmd {
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        set
+    }
+
+    fn get() -> Cmd {
+        let mut get = redis::cmd("GET");
+        get.arg("key");
+        get
+    }
+
+    fn is_rejection(error: &RedisError) -> bool {
+        error.kind() == ErrorKind::ClientError
+            && error.to_string().contains(redis::ABANDONED_REQUEST_ERROR)
+    }
+
+    #[tokio::test]
+    async fn a_request_runs_under_a_mark_only_if_its_caller_can_give_it_up() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+        let mut publish = redis::cmd("PUBLISH");
+        publish.arg("channel").arg("news");
+        let mut batch = redis::pipe();
+        batch
+            .cmd("GET")
+            .arg("key")
+            .cmd("SET")
+            .arg("key")
+            .arg("value");
+        let mut batch_of_reads = redis::pipe();
+        batch_of_reads.cmd("GET").arg("key").cmd("GET").arg("other");
+
+        // Whatever may have an effect, and a script.
+        fn id_of_the_mark(client: &Client, kind: RequestKind<'_>) -> Option<u64> {
+            client.request_mark(7, kind).map(|mark| mark.id())
+        }
+        assert_eq!(
+            id_of_the_mark(&client, RequestKind::Command(&set())),
+            Some(7)
+        );
+        assert_eq!(
+            id_of_the_mark(&client, RequestKind::Command(&publish)),
+            Some(7)
+        );
+        assert_eq!(id_of_the_mark(&client, RequestKind::Batch(&batch)), Some(7));
+        assert_eq!(id_of_the_mark(&client, RequestKind::Script), Some(7));
+        // Not a plain read of keys.
+        assert_eq!(id_of_the_mark(&client, RequestKind::Command(&get())), None);
+        assert_eq!(
+            id_of_the_mark(&client, RequestKind::Batch(&batch_of_reads)),
+            None
+        );
+
+        // And nothing in a client whose callers make no promise: it stays as it was.
+        let other = node.client(false, false).await;
+        assert!(
+            other
+                .request_mark(7, RequestKind::Command(&set()))
+                .is_none()
+        );
+        assert!(other.request_mark(7, RequestKind::Script).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_that_its_caller_gave_up_is_not_sent_and_a_read_is() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+
+        // The caller of request 1, a write, gives it up before it is sent.
+        let mark = client.request_mark(1, RequestKind::Command(&set()));
+        client.abandon_request(1);
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+        assert!(is_rejection(&result.unwrap_err()));
+        assert_eq!(node.got("SET"), 0);
+
+        // A read with the same id carries no mark: it is sent.
+        let mark = client.request_mark(1, RequestKind::Command(&get()));
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut get(), None).await },
+            )
+            .await;
+        assert_eq!(result.unwrap(), Value::Nil);
+        assert_eq!(node.got("GET"), 1);
+
+        // Once the request is forgotten, a request with that id is sent again.
+        client.forget_request(1);
+        let mark = client.request_mark(1, RequestKind::Command(&set()));
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert_eq!(node.got("SET"), 1);
+    }
+
+    /// A client that is being closed gives up every request of it, also the ones that come
+    /// later: a write is not sent, whatever its id, and forgetting it changes nothing. A
+    /// plain read of keys runs under no mark, so it is still sent.
+    #[tokio::test]
+    async fn a_client_that_gave_up_every_request_sends_no_write_and_sends_a_read() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+        client.abandon_every_request();
+
+        // A write that comes later is not sent.
+        let mark = client.request_mark(1, RequestKind::Command(&set()));
+        assert!(mark.is_some(), "the client runs a write under a mark");
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+        let error = result.expect_err("a write of a client that gave up every request was sent");
+        assert!(is_rejection(&error), "{error}");
+
+        // Nor a later one that takes the id of a request that was forgotten.
+        client.forget_request(1);
+        let mark = client.request_mark(1, RequestKind::Command(&set()));
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+        let error = result.expect_err("a later write with the id of a forgotten request was sent");
+        assert!(is_rejection(&error), "{error}");
+        client.forget_request(1);
+        assert_eq!(node.got("SET"), 0);
+
+        // A plain read of keys is.
+        let mark = client.request_mark(3, RequestKind::Command(&get()));
+        assert!(mark.is_none(), "a plain read of keys runs under no mark");
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut get(), None).await },
+            )
+            .await;
+        assert_eq!(result.unwrap(), Value::Nil);
+        assert_eq!(node.got("GET"), 1);
+    }
+
+    /// A client whose callers make no promise has no marks. Told to give up every request,
+    /// it stays as it was: its writes are sent.
+    #[tokio::test]
+    async fn a_client_that_makes_no_promise_gives_up_nothing() {
+        let node = FakeNode::start();
+        let client = node.client(false, false).await;
+        assert!(client.abandoned_requests.is_none());
+        client.abandon_every_request();
+
+        let mut sender = client.clone();
+        let result = sender.send_command(&mut set(), None).await;
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert_eq!(node.got("SET"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_and_the_commands_of_a_script_that_were_given_up_are_not_sent() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+
+        let mut batch = redis::pipe();
+        batch.cmd("SET").arg("key").arg("value");
+        let mark = client.request_mark(1, RequestKind::Batch(&batch));
+        client.abandon_request(1);
+        let mut sender = client.clone();
+        let result = Client::as_request(mark, async move {
+            sender
+                .send_pipeline(&batch, None, true, None, Default::default())
+                .await
+        })
+        .await;
+        assert!(is_rejection(&result.unwrap_err()));
+
+        // A script is called by its hash under the mark of its request.
+        let mark = client.request_mark(2, RequestKind::Script);
+        client.abandon_request(2);
+        let mut sender = client.clone();
+        let result = Client::as_request(mark, async move {
+            sender
+                .invoke_script("some-hash", &vec![&b"key"[..]], &vec![], None)
+                .await
+        })
+        .await;
+        assert!(is_rejection(&result.unwrap_err()));
+
+        assert_eq!(node.got("SET"), 0);
+        assert_eq!(node.got("EVALSHA"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lazy_client_is_created_although_the_caller_of_its_first_request_gave_it_up() {
+        let node = FakeNode::start();
+        let client = node.client(true, true).await;
+        assert_eq!(
+            node.got("CLUSTER SLOTS"),
+            0,
+            "the client is not connected yet"
+        );
+
+        // The first request, a write, is given up before the client is created.
+        let mark = client.request_mark(1, RequestKind::Command(&set()));
+        client.abandon_request(1);
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+
+        // The write was not sent, and the client was created: it asked for the slots.
+        assert!(is_rejection(&result.unwrap_err()));
+        assert_eq!(node.got("SET"), 0);
+        assert!(
+            node.got("CLUSTER SLOTS") > 0,
+            "{:?}",
+            node.got.lock().unwrap()
+        );
+
+        // The next request finds it connected.
+        let mark = client.request_mark(2, RequestKind::Command(&set()));
+        let mut sender = client.clone();
+        let result =
+            Client::as_request(
+                mark,
+                async move { sender.send_command(&mut set(), None).await },
+            )
+            .await;
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert_eq!(node.got("SET"), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn no_request_of_a_binding_that_marks_its_requests_runs_in_no_scope() {
+        let node = FakeNode::start();
+        let client = node.client(true, true).await;
+
+        // As a binding does: each request under the mark that the client gives for it.
+        for (id, command) in [(1, set()), (2, get()), (3, set())] {
+            let mark = client.request_mark(id, RequestKind::Command(&command));
+            let mut sender = client.clone();
+            let mut command = command;
+            Client::as_request(mark, async move {
+                sender.send_command(&mut command, None).await
+            })
+            .await
+            .unwrap();
+            client.forget_request(id);
+        }
+        let mut sender = client.clone();
+        sender
+            .update_connection_password(Some("secret".to_string()), true)
+            .await
+            .unwrap();
+        assert_eq!(client.requests_in_no_scope().await, 0);
+
+        // A write that a binding forgot to mark is counted.
+        let mut sender = client.clone();
+        sender.send_command(&mut set(), None).await.unwrap();
+        assert_eq!(client.requests_in_no_scope().await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_new_credentials_of_the_connections_are_not_part_of_a_request() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+        let requests = client.abandoned_requests.clone().unwrap();
+        let mark = redis::RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        // As when a token is refreshed before a request: the new password is kept, and with
+        // `immediate_auth` it is also sent to every node, inside a request that its caller
+        // gave up. Both are done whole.
+        let mut sender = client.clone();
+        let (kept, sent) = mark
+            .scope(async move {
+                let kept = sender
+                    .update_connection_password(Some("first".to_string()), false)
+                    .await;
+                let sent = sender
+                    .update_connection_password(Some("second".to_string()), true)
+                    .await;
+                (kept, sent)
+            })
+            .await;
+
+        assert!(kept.is_ok(), "{kept:?}");
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(node.got("AUTH second"), 1, "{:?}", node.got.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn resetting_a_client_that_goes_back_to_its_pool_is_not_part_of_a_request() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+        let requests = client.abandoned_requests.clone().unwrap();
+        let mark = redis::RequestMark::new(&requests, 1);
+        mark.abandon();
+        // The borrower may have left another database selected: the reset selects the
+        // configured one again on every node.
+        client.db_maybe_dirty.store(true, Ordering::Release);
+
+        let mut sender = client.clone();
+        let reset = mark
+            .scope(async move { sender.reset_connection_state(0).await })
+            .await;
+
+        assert!(reset.is_ok(), "{reset:?}");
+        assert_eq!(node.got("SELECT 0"), 1, "{:?}", node.got.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn what_the_synchronizer_of_the_subscriptions_sends_is_not_part_of_a_request() {
+        let node = FakeNode::start();
+        let client = node.client(true, false).await;
+        let requests = client.abandoned_requests.clone().unwrap();
+        let mark = redis::RequestMark::new(&requests, 1);
+        mark.abandon();
+        let mut wrapper = client.internal_client.read().await.clone();
+        // Any command serves: the synchronizer hands the ones of a subscription.
+        let mut command = redis::cmd("PUBLISH");
+        command.arg("channel").arg("news");
+
+        let applied = mark
+            .scope(async { wrapper.apply_pubsub_command(&mut command, None).await })
+            .await;
+
+        assert!(applied.is_ok(), "{applied:?}");
+        assert_eq!(node.got("PUBLISH"), 1, "{:?}", node.got.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_request_that_a_client_makes_while_it_is_created_is_not_part_of_a_request() {
+        let node = FakeNode::start();
+        let synchronizer = create_pubsub_synchronizer(
+            None,
+            None,
+            false,
+            std::sync::Weak::new(),
+            None,
+            Duration::from_millis(250),
+        )
+        .await;
+        // A client with a sharded subscription asks a node for its version while it is
+        // created, to refuse an engine that has no such subscriptions.
+        let mut request = node.request(true, false);
+        request.pubsub_subscriptions = Some(std::collections::HashMap::from([(
+            redis::PubSubSubscriptionKind::Sharded,
+            std::collections::HashSet::from([b"channel".to_vec()]),
+        )]));
+        let requests = redis::AbandonedRequests::new();
+        let mark = redis::RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        let created = mark
+            .scope(create_cluster_client(
+                request,
+                None,
+                None,
+                synchronizer,
+                None,
+            ))
+            .await;
+
+        assert!(created.is_ok(), "{:?}", created.err());
+        assert_eq!(node.got("INFO"), 1, "{:?}", node.got.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod requests_with_a_later_part_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    /// The value that the fake node has for a key that was not written.
+    const OLD: &str = "old";
+
+    /// The timeout of a request, in milliseconds. A cluster client waits 1280 ms before it
+    /// sends again a command that a node asked it to try again, so the request times out
+    /// while a part of it waits.
+    const REQUEST_TIMEOUT: u32 = 250;
+
+    /// A key whose write the fake node reads and never answers.
+    const KEY_OF_NO_ANSWER: &str = "no answer";
+
+    /// The timeout of the request with partial results, in milliseconds. The client stops
+    /// waiting for the nodes 100 ms before it, and fails the request 100 ms after it: the
+    /// test has 200 ms between the reply that it expects and a timeout. With
+    /// [`REQUEST_TIMEOUT`] it would have 50 ms.
+    const PARTIAL_RESULTS_TIMEOUT: u32 = 1_000;
+
+    /// What the fake node keeps.
+    #[derive(Default)]
+    struct Kept {
+        /// The value of each key that was written.
+        values: HashMap<String, String>,
+        /// How many times a write of each key arrived, applied or not.
+        writes: HashMap<String, usize>,
+        /// How many times each command arrived, by its name.
+        commands: HashMap<String, usize>,
+    }
+
+    impl Kept {
+        /// The reply of the node to a `GET` of `key`.
+        fn read(&self, key: &str) -> String {
+            let value = self.values.get(key).map_or(OLD, String::as_str);
+            format!("${}\r\n{value}\r\n", value.len())
+        }
+
+        /// The reply of the node to an `MSET` of `pairs`, each a key and its value. The
+        /// first write of `key_to_try_again` is not applied.
+        fn write(&mut self, pairs: &[String], key_to_try_again: &str) -> &'static str {
+            let mut try_again = false;
+            for pair in pairs.chunks(2) {
+                let writes = self.writes.entry(pair[0].clone()).or_default();
+                *writes += 1;
+                try_again |= pair[0] == key_to_try_again && *writes == 1;
+            }
+            if try_again {
+                return "-TRYAGAIN Multiple keys request during rehashing of slot\r\n";
+            }
+            for pair in pairs.chunks(2) {
+                self.values.insert(pair[0].clone(), pair[1].clone());
+            }
+            "+OK\r\n"
+        }
+    }
+
+    /// A node that owns every slot. It answers the handshake of a client, `CLUSTER SLOTS`,
+    /// `GET` and `MSET`, and `OK` to the rest. To the first write of one key it answers
+    /// `TRYAGAIN`, as a node does while a slot migrates, and does not apply it; it applies
+    /// every other write, but the write of [`KEY_OF_NO_ANSWER`], which it does not answer.
+    /// To the first `EVALSHA` it answers that it does not have the script.
+    struct FakeNode {
+        port: u16,
+        kept: Arc<Mutex<Kept>>,
+    }
+
+    impl FakeNode {
+        fn start(key_to_try_again: &'static str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let kept = Arc::new(Mutex::new(Kept::default()));
+            let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+            let kept_by_node = kept.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else {
+                        return;
+                    };
+                    let kept = kept_by_node.clone();
+                    let slots = slots.clone();
+                    std::thread::spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(read @ 1..) = socket.read(&mut chunk) {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some((words, used)) = first_command(&pending) {
+                                pending.drain(..used);
+                                let name = words[0].to_ascii_uppercase();
+                                let arrived = {
+                                    let mut kept = kept.lock().unwrap();
+                                    let arrived = kept.commands.entry(name.clone()).or_default();
+                                    *arrived += 1;
+                                    *arrived
+                                };
+                                let reply = match name.as_str() {
+                                    "PING" => "+PONG\r\n".to_string(),
+                                    "EVALSHA" if arrived == 1 => {
+                                        "-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                            .to_string()
+                                    }
+                                    "CLUSTER" => slots.clone(),
+                                    "INFO" => {
+                                        let info = "# Server\r\nredis_version:7.2.4\r\n";
+                                        format!("${}\r\n{info}\r\n", info.len())
+                                    }
+                                    "GET" => kept.lock().unwrap().read(&words[1]),
+                                    // Nothing goes back: the node does not answer.
+                                    "MSET" if words[1] == KEY_OF_NO_ANSWER => String::new(),
+                                    "MSET" => kept
+                                        .lock()
+                                        .unwrap()
+                                        .write(&words[1..], key_to_try_again)
+                                        .to_string(),
+                                    _ => "+OK\r\n".to_string(),
+                                };
+                                if socket.write_all(reply.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { port, kept }
+        }
+
+        /// How many times a write of `key` arrived at the node, applied or not.
+        fn writes_of(&self, key: &str) -> usize {
+            self.kept
+                .lock()
+                .unwrap()
+                .writes
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// How many times the command `name` arrived at the node.
+        fn got(&self, name: &str) -> usize {
+            self.kept
+                .lock()
+                .unwrap()
+                .commands
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// A cluster client of the node whose callers await each reply: it runs what may
+        /// have an effect under the mark of its request.
+        async fn client(&self) -> Client {
+            self.client_with(true, REQUEST_TIMEOUT).await
+        }
+
+        /// A cluster client of the node, whose requests time out after `timeout`
+        /// milliseconds. One whose callers do not await each reply has no marks: it is the
+        /// client as it was.
+        async fn client_with(&self, caller_awaits_each_reply: bool, timeout: u32) -> Client {
+            let request = ConnectionRequest {
+                addresses: vec![NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: self.port,
+                    unix_socket_path: None,
+                }],
+                cluster_mode_enabled: true,
+                protocol: Some(redis::ProtocolVersion::RESP2),
+                request_timeout: Some(timeout),
+                caller_awaits_each_reply,
+                ..Default::default()
+            };
+            Client::new(request, None)
+                .await
+                .unwrap_or_else(|error| panic!("no client of the fake node: {error}"))
+        }
+    }
+
+    /// The first command in `bytes`, as its words, and how many bytes it takes; `None` if
+    /// it is not all there yet.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at
+                + bytes
+                    .get(at..)?
+                    .windows(2)
+                    .position(|pair| pair == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut words = Vec::new();
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            words.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            at = end + 2;
+        }
+        Some((words, at))
+    }
+
+    /// A write of two slots whose caller got a timeout, as a binding runs it: under the mark
+    /// of its request, which the binding forgets when the request ends. The node applied
+    /// the write of `foo` and asked the client to try that of `bar` again, and the client
+    /// waits before it does, longer than the timeout of the request. When it tries, the
+    /// request is over: the write of `bar` is not sent again, and the value that the caller
+    /// read after the timeout does not change.
+    ///
+    /// Without a mark the client sends it again: that is the client as it was, and
+    /// `a_write_whose_caller_got_a_timeout_is_sent_again_by_a_client_without_marks` shows it.
+    #[tokio::test]
+    async fn a_write_whose_caller_got_a_timeout_is_not_sent_again_once_its_request_is_over() {
+        let node = FakeNode::start("bar");
+        let mut client = node.client().await;
+        let old = redis::Value::BulkString(OLD.as_bytes().to_vec().into());
+
+        let mut write = redis::cmd("MSET");
+        write.arg("foo").arg("new").arg("bar").arg("new");
+        let mark = client.request_mark(1, RequestKind::Command(&write));
+        assert!(mark.is_some(), "the client runs a write under a mark");
+        let error = Client::as_request(mark, client.send_command(&mut write, None))
+            .await
+            .expect_err("the write of `bar` waits to be sent again for longer than the timeout");
+        assert!(error.is_timeout(), "{error}");
+        client.forget_request(1);
+        assert_eq!(node.writes_of("bar"), 1);
+
+        // The caller, who was told that the write failed, reads the key.
+        let mut read = redis::cmd("GET");
+        read.arg("bar");
+        let value = client.send_command(&mut read, None).await.unwrap();
+        assert_eq!(value, old);
+
+        // Well past the wait of the client before it sends a command again.
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert_eq!(
+            node.writes_of("bar"),
+            1,
+            "the client sent the write again after its caller got the timeout and read the key"
+        );
+        let value = client.send_command(&mut read, None).await.unwrap();
+        assert_eq!(value, old, "the value changed after the read of the caller");
+    }
+
+    /// The same write on a client whose callers do not await each reply, which gives no
+    /// mark: that is the client as it was. The caller gets the timeout and reads the key, and
+    /// the client still sends the write of `bar` again when its wait ends, so the value
+    /// changes after the read of the caller. It is the known limit of a client without
+    /// marks, kept here so that a change of it shows.
+    #[tokio::test]
+    async fn a_write_whose_caller_got_a_timeout_is_sent_again_by_a_client_without_marks() {
+        let node = FakeNode::start("bar");
+        let mut client = node.client_with(false, REQUEST_TIMEOUT).await;
+        let old = redis::Value::BulkString(OLD.as_bytes().to_vec().into());
+
+        let mut write = redis::cmd("MSET");
+        write.arg("foo").arg("new").arg("bar").arg("new");
+        assert!(
+            client
+                .request_mark(1, RequestKind::Command(&write))
+                .is_none(),
+            "this client gives no mark to run a request under"
+        );
+        let error = client
+            .send_command(&mut write, None)
+            .await
+            .expect_err("the write of `bar` waits to be sent again for longer than the timeout");
+        assert!(error.is_timeout(), "{error}");
+        assert_eq!(node.writes_of("bar"), 1);
+
+        // The caller, who was told that the write failed, reads the key.
+        let mut read = redis::cmd("GET");
+        read.arg("bar");
+        let value = client.send_command(&mut read, None).await.unwrap();
+        assert_eq!(value, old);
+
+        // Well past the wait of the client before it sends a command again.
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert_eq!(
+            node.writes_of("bar"),
+            2,
+            "the client did not send the write again: a client without marks changed"
+        );
+        let value = client.send_command(&mut read, None).await.unwrap();
+        assert_eq!(
+            value,
+            redis::Value::BulkString(b"new".to_vec().into()),
+            "the write that the client sent again was not applied"
+        );
+    }
+
+    /// A write to every primary with partial results, as a binding runs it: under the mark
+    /// of its request. `Client::send_command` gives such a command a deadline of its own, a
+    /// little before the timeout of the request, and makes the copy of the command that the
+    /// cluster connection sends to each node. Here the node does not answer. At that
+    /// deadline the request ends well, with the node given as one that did not answer, and
+    /// nobody gave the request up: without the deadline the request would end with a
+    /// timeout, as an error.
+    ///
+    /// The request went under its mark all the way, and it is over when its caller gets
+    /// that reply: a part of it that a connection still held would not be written any more.
+    /// What a connection does with such a part is in the tests of the cluster connection
+    /// (`a_write_with_partial_results_is_not_written_to_a_node_given_as_timed_out`).
+    #[tokio::test]
+    async fn a_write_with_partial_results_is_over_when_it_gives_a_node_as_timed_out() {
+        let node = FakeNode::start("no key of this test");
+        let mut client = node.client_with(true, PARTIAL_RESULTS_TIMEOUT).await;
+        let requests = client.abandoned_requests.clone().unwrap();
+
+        let mut write = redis::cmd("MSET");
+        write
+            .arg(KEY_OF_NO_ANSWER)
+            .arg("new")
+            .set_allow_partial_results(true);
+        let to_every_primary = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+        let mark = client
+            .request_mark(1, RequestKind::Command(&write))
+            .expect("the client runs a write under a mark");
+        // A copy of the mark, as a part of the request that a connection holds has.
+        let part = mark.clone();
+        let reply = Client::as_request(
+            Some(mark),
+            client.send_command(&mut write, Some(to_every_primary)),
+        )
+        .await
+        .expect("with partial results a node that does not answer is an entry of the reply");
+
+        let entries = match reply {
+            Value::Map(entries) => entries,
+            other => panic!("partial results are a map: {other:?}"),
+        };
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            matches!(&entries[0].1, Value::ServerError(_)),
+            "the node did not answer: {entries:?}"
+        );
+        assert_eq!(node.got("MSET"), 1);
+
+        // Nobody gave the request up, and it is over.
+        assert!(requests.is_empty());
+        assert!(
+            part.write_unless_abandoned(|| ()).is_none(),
+            "a part of the request could still be written after its caller got the reply"
+        );
+        client.forget_request(1);
+        // The write reached the cluster connection under its mark.
+        #[cfg(debug_assertions)]
+        assert_eq!(client.requests_in_no_scope().await, 0);
+    }
+
+    /// A script that the node does not have: the client loads it and calls it again. Those
+    /// are later parts of the same request, sent while the request lasts, so they are sent
+    /// under its mark as the first call was.
+    #[tokio::test]
+    async fn a_script_that_the_node_does_not_have_is_loaded_and_called_again() {
+        let node = FakeNode::start("no key of this test");
+        let mut client = node.client().await;
+        let hash = crate::scripts_container::add_script(b"return 'a script of this test'");
+
+        let mark = client.request_mark(1, RequestKind::Script);
+        assert!(mark.is_some(), "the client runs a script under a mark");
+        let result = Client::as_request(
+            mark,
+            client.invoke_script(&hash, &vec![&b"key"[..]], &vec![], None),
+        )
+        .await;
+        client.forget_request(1);
+
+        assert_eq!(result.unwrap(), Value::Okay);
+        assert_eq!(node.got("EVALSHA"), 2);
+        assert_eq!(node.got("SCRIPT"), 1);
     }
 }
