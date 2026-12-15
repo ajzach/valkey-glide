@@ -1845,6 +1845,27 @@ mod tests_routing {
     use core::panic;
     use std::sync::{Arc, RwLock};
 
+    /// Every sub-command of a multi-slot command keeps the command's own response timeout,
+    /// so that a part of a request waits for its node no longer than the whole request.
+    #[test]
+    fn multi_slot_sub_commands_keep_the_response_timeout() {
+        for timeout in [Some(std::time::Duration::from_millis(250)), None] {
+            let mut original_cmd = cmd("MGET");
+            original_cmd.arg("foo").arg("bar").arg("baz");
+            original_cmd.set_response_timeout(timeout);
+            let Some(RoutingInfo::MultiNode((MultipleNodeRoutingInfo::MultiSlot((routes, _)), _))) =
+                RoutingInfo::for_routable(&original_cmd)
+            else {
+                panic!("MGET of keys of three slots is not multi-slot");
+            };
+            assert!(routes.len() > 1);
+            for (_, indices) in routes {
+                let sub_command = command_for_multi_slot_indices(&original_cmd, indices.iter());
+                assert_eq!(sub_command.response_timeout(), timeout);
+            }
+        }
+    }
+
     /// `BLOB.RDMA_GET <key> <rkey> <remote-address> <length>`, the read half of an RDMA
     /// transfer.
     fn rdma_get(key: &str) -> crate::Cmd {

@@ -7653,6 +7653,94 @@ mod tests {
         release: std::sync::Arc<tokio::sync::Notify>,
     }
 
+    /// Answer as the only node of a cluster that owns every slot, well enough for
+    /// a cluster client to connect: `CLUSTER` (`CLUSTER SLOTS`) gets that one
+    /// shard at `127.0.0.1:port`, `PING` gets `PONG`, `INFO` reports the master
+    /// role, `MGET` gets no reply at all, and anything else gets `OK`.
+    async fn serve_as_a_cluster_node_that_never_answers_mget(
+        listener: tokio::net::TcpListener,
+        port: u16,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let slots = format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read @ 1..) = socket.read(&mut chunk).await {
+                    pending.extend_from_slice(&chunk[..read]);
+                    while let Some((name, used)) = first_command_name(&pending) {
+                        pending.drain(..used);
+                        let reply: &[u8] = match name.to_ascii_uppercase().as_slice() {
+                            b"MGET" => continue,
+                            b"CLUSTER" => slots.as_bytes(),
+                            b"PING" => b"+PONG\r\n",
+                            b"INFO" => b"$13\r\nrole:master\r\n\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        if socket.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// A cluster request's in-flight slot comes back when its caller's timeout
+    /// ends, although the cluster still waits for the node: the sub-commands of
+    /// a multi-slot `MGET` that the node never answers must not hold the slots
+    /// of the limit.
+    #[tokio::test]
+    async fn cluster_request_releases_its_slot_when_its_caller_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_as_a_cluster_node_that_never_answers_mget(
+            listener, port,
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            request_timeout: Some(100),
+            inflight_requests_limit: Some(2),
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("connects");
+        let limit = client.available_inflight_count();
+        assert_eq!(limit, 2);
+
+        for _ in 0..2 {
+            // Keys of different slots: the `MGET` is split into sub-commands.
+            let mut cmd = redis::cmd("MGET");
+            cmd.arg("a").arg("b");
+            let reply = client.send_command(&mut cmd, None).await;
+            assert!(
+                reply.as_ref().is_err_and(|error| error.is_timeout()),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(
+            client.available_inflight_count(),
+            limit,
+            "the slots are still taken after their callers timed out"
+        );
+        let mut cmd = redis::cmd("MGET");
+        cmd.arg("a").arg("b");
+        let reply = client.send_command(&mut cmd, None).await;
+        assert!(
+            !format!("{reply:?}").contains("Reached maximum inflight requests"),
+            "{reply:?}"
+        );
+    }
+
     /// [`serve_as_a_primary`], except that the reply to `held`'s command waits
     /// until the test releases it.
     async fn serve_as_a_primary_holding(
