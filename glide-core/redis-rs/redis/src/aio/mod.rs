@@ -96,6 +96,23 @@ pub trait ConnectionLike {
     fn update_push_manager_node_address(&mut self, _address: String) {
         // Default: no-op
     }
+
+    /// Resolves when every request this connection has taken so far is finished: answered by
+    /// the server, dropped before it was written, or failed because the connection ended. A
+    /// request whose caller stopped waiting is not finished until then, since the server may
+    /// still read it.
+    ///
+    /// The cluster client waits for this before it uses a connection that replaces this one,
+    /// so that the server cannot apply a request sent here after a later one sent on the
+    /// replacement. The default resolves at once: a connection without a queue of its own has
+    /// nothing to wait for.
+    fn requests_finished(&self) -> futures_util::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Closes the connection at once, failing what it has not finished. The default does
+    /// nothing.
+    fn close_now(&self) {}
 }
 
 /// Implements ability to notify about disconnection events

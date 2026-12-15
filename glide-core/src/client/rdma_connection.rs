@@ -255,6 +255,17 @@ mod with_rdma {
         fn update_push_manager_node_address(&mut self, address: String) {
             self.inner.update_push_manager_node_address(address)
         }
+
+        // The default answers "nothing to wait for", which would let the cluster client use
+        // a replacement of this connection while the server can still apply a request sent
+        // on it.
+        fn requests_finished(&self) -> futures::future::BoxFuture<'static, ()> {
+            self.inner.requests_finished()
+        }
+
+        fn close_now(&self) {
+            self.inner.close_now()
+        }
     }
 
     impl Connect for GlideConnection {

@@ -134,17 +134,32 @@ where
         };
         match unhealthy {
             None => Ok((node, false)),
-            Some(conn_type) => connect_and_check_prepared(
-                addr,
-                params.clone(),
-                None,
-                conn_type,
-                Some(node),
-                glide_connection_options,
-            )
-            .await
-            .get_node()
-            .map(|node| (node, false)),
+            Some(conn_type) => {
+                let replaced_user_connection = (conn_type
+                    != RefreshConnectionType::OnlyManagementConnection)
+                    .then(|| node.user_connection.conn.clone());
+                connect_and_check_prepared(
+                    addr,
+                    params.clone(),
+                    None,
+                    conn_type,
+                    Some(node),
+                    glide_connection_options,
+                )
+                .await
+                .get_node()
+                .map(|mut node| {
+                    if let Some(replaced) = replaced_user_connection {
+                        node.user_connection.conn = after_replaced_connection_finished(
+                            node.user_connection.conn,
+                            replaced,
+                            params.connection_timeout,
+                            addr.as_str(),
+                        );
+                    }
+                    (node, false)
+                })
+            }
         }
     } else {
         connect_and_check_prepared(
@@ -159,6 +174,56 @@ where
         .get_node()
         .map(|node| (node, false))
     }
+}
+
+/// The user connection `new`, which replaces `replaced` because `replaced` failed its check,
+/// made usable only once `replaced` has finished every request it took, or after `limit`.
+///
+/// A request that `replaced` already wrote, or still holds in its queue, can reach the node
+/// after its caller got an error (a timeout, or a connection taken for dead). If a later
+/// request went out on `new` first, the node could apply the two in the wrong order: an
+/// acknowledged write followed by an older one that failed, which leaves the older value.
+/// So requests to the node wait for `new` until `replaced` has an answer for everything it
+/// took (see [`ConnectionLike::requests_finished`]); then `replaced` is closed, so that a
+/// request still holding it cannot send anything more on it. Other nodes do not wait.
+///
+/// After `limit` (the client's connection timeout: how long it already waits to get a
+/// connection to a node), `replaced` is closed and `new` is used anyway. What the node already
+/// received on `replaced` may still be applied after that: past the limit, the order is not
+/// guaranteed.
+///
+/// The wait runs in a task of its own, so `replaced` is closed even if no request goes to the
+/// node.
+fn after_replaced_connection_finished<C>(
+    new: ConnectionFuture<C>,
+    replaced: ConnectionFuture<C>,
+    limit: std::time::Duration,
+    address: &str,
+) -> ConnectionFuture<C>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+{
+    let address = address.to_string();
+    let gated: ConnectionFuture<C> = async move {
+        let replaced = replaced.await;
+        if tokio::time::timeout(limit, replaced.requests_finished())
+            .await
+            .is_err()
+        {
+            warn!(
+                "The replaced connection to {} still had unfinished requests after {:?}; it is \
+                 closed, and what the node already received on it may be applied after requests \
+                 sent on the new connection",
+                address, limit
+            );
+        }
+        replaced.close_now();
+        new.await
+    }
+    .boxed()
+    .shared();
+    tokio::spawn(gated.clone().map(drop));
+    gated
 }
 
 /// Checks the management connection of `node`, whose user connection is healthy, and replaces it
@@ -614,4 +679,135 @@ where
 /// - IPv6 bracketed: "[<ipv6>]:<port>" (e.g., "[2001:db8::1]:6379")
 pub fn get_host_and_port_from_addr(addr: &str) -> Option<(&str, u16)> {
     parse_cluster_address(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pipeline::PipelineRetryStrategy, types::RedisFuture, Cmd, Value};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    /// A connection whose requests finish when its sender is used or dropped.
+    #[derive(Clone)]
+    struct FakeConnection {
+        requests_finished: future::Shared<BoxFuture<'static, ()>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl FakeConnection {
+        fn new() -> (Self, oneshot::Sender<()>) {
+            let (finish, finished) = oneshot::channel::<()>();
+            let connection = FakeConnection {
+                requests_finished: finished.map(drop).boxed().shared(),
+                closed: Arc::new(AtomicBool::new(false)),
+            };
+            (connection, finish)
+        }
+
+        fn ready(&self) -> ConnectionFuture<Self> {
+            future::ready(self.clone()).boxed().shared()
+        }
+
+        fn closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+
+    impl ConnectionLike for FakeConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            unreachable!("the gate sends nothing")
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _cmd: &'a crate::Pipeline,
+            _offset: usize,
+            _count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            unreachable!("the gate sends nothing")
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed()
+        }
+
+        fn requests_finished(&self) -> BoxFuture<'static, ()> {
+            self.requests_finished.clone().boxed()
+        }
+
+        fn close_now(&self) {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// The new connection is handed out only after the replaced one has finished its
+    /// requests, and the replaced one is closed then.
+    #[tokio::test(start_paused = true)]
+    async fn new_connection_waits_for_the_replaced_one_to_finish() {
+        let (replaced, finish) = FakeConnection::new();
+        let (new, _new_finish) = FakeConnection::new();
+        let gated =
+            after_replaced_connection_finished(new.ready(), replaced.ready(), LIMIT, "node:1");
+
+        assert!(
+            tokio::time::timeout(LIMIT / 2, gated.clone())
+                .await
+                .is_err(),
+            "the new connection was handed out while the replaced one had open requests"
+        );
+        assert!(!replaced.closed(), "closed with open requests");
+
+        let started = tokio::time::Instant::now();
+        finish.send(()).unwrap();
+        let handed_out = gated.await;
+        assert!(
+            started.elapsed() < LIMIT / 2,
+            "the new connection waited for the limit"
+        );
+        assert!(Arc::ptr_eq(&handed_out.closed, &new.closed));
+        assert!(replaced.closed(), "the replaced connection was not closed");
+        assert!(!new.closed());
+    }
+
+    /// A replaced connection that never finishes holds the new one back for `limit` at most,
+    /// and is closed then.
+    #[tokio::test(start_paused = true)]
+    async fn new_connection_is_handed_out_after_the_limit() {
+        let (replaced, _finish) = FakeConnection::new();
+        let (new, _new_finish) = FakeConnection::new();
+        let started = tokio::time::Instant::now();
+        let gated =
+            after_replaced_connection_finished(new.ready(), replaced.ready(), LIMIT, "node:1");
+
+        let handed_out = gated.await;
+        assert_eq!(started.elapsed(), LIMIT);
+        assert!(Arc::ptr_eq(&handed_out.closed, &new.closed));
+        assert!(replaced.closed(), "the replaced connection was not closed");
+    }
+
+    /// The wait runs by itself: the replaced connection is closed when it has finished even
+    /// if nothing asks for the new one.
+    #[tokio::test(start_paused = true)]
+    async fn replaced_connection_is_closed_without_anyone_asking_for_the_new_one() {
+        let (replaced, finish) = FakeConnection::new();
+        let (new, _new_finish) = FakeConnection::new();
+        let _gated =
+            after_replaced_connection_finished(new.ready(), replaced.ready(), LIMIT, "node:1");
+
+        finish.send(()).unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(replaced.closed(), "the replaced connection was not closed");
+    }
 }

@@ -254,6 +254,8 @@ struct InFlight {
     fenced_result: Option<RedisResult<Value>>,
     /// The request was written after `ASKING`, whose reply comes first and is discarded.
     asking: bool,
+    /// Counts the request as open until its last reply is read or the connection ends.
+    _open: OpenRequest,
 }
 
 // A single message sent through the pipeline
@@ -265,6 +267,56 @@ struct PipelineMessage<S> {
     is_transaction: bool,
     is_fenced: bool,
     asking: bool,
+    /// Counts the request as open from the moment it enters the channel.
+    open: OpenRequest,
+}
+
+/// The requests a connection has taken and not finished.
+///
+/// A request is open from the moment it enters the connection's channel until its last reply
+/// is read, it is dropped without being written (its caller gave it up before the writer got
+/// to it), or the connection's task ends. A request whose caller stopped waiting for it stays
+/// open while the server may still read it: that is what [`Pipeline::requests_finished`]
+/// waits for, so that a connection that replaces this one is not used while the server can
+/// still apply something sent on this one.
+#[derive(Default)]
+struct OpenRequests {
+    count: std::sync::atomic::AtomicUsize,
+    none_open: tokio::sync::Notify,
+}
+
+/// One open request of [`OpenRequests`]; dropping it closes the request.
+struct OpenRequest(Arc<OpenRequests>);
+
+impl OpenRequest {
+    fn new(requests: &Arc<OpenRequests>) -> Self {
+        requests.count.fetch_add(1, Ordering::AcqRel);
+        OpenRequest(requests.clone())
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.none_open.notify_waiters();
+        }
+    }
+}
+
+impl OpenRequests {
+    /// Resolves when no request is open. A request taken after that is not waited for.
+    async fn none_open(self: Arc<Self>) {
+        loop {
+            let notified = self.none_open.notified();
+            tokio::pin!(notified);
+            // Registered before the count is read, so a close between the two is not missed.
+            notified.as_mut().enable();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Wrapper around a `Stream + Sink` where each item sent through the `Sink` results in one or more
@@ -288,6 +340,8 @@ pub(crate) struct Pipeline<SinkItem> {
     progress: Arc<AtomicU64>,
     /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
     abort_handle: AbortHandle,
+    /// The requests this connection has taken and not finished.
+    open_requests: Arc<OpenRequests>,
     /// Set once the server tracks keys for the client-side cache on this connection
     /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
     /// when the connection closes.
@@ -672,6 +726,7 @@ where
             is_transaction,
             is_fenced,
             asking,
+            open,
         }: PipelineMessage<SinkItem>,
     ) -> Result<(), Self::Error> {
         // A message was pulled from the channel into the sink, so a channel slot
@@ -720,6 +775,7 @@ where
                     is_fenced,
                     fenced_result: None,
                     asking,
+                    _open: open,
                 };
 
                 // TODO #7666: Stop a request that never gets a reply (e.g. an empty command)
@@ -850,6 +906,7 @@ where
         let is_stream_closed = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
         let tracking_on = Arc::new(AtomicBool::new(false));
+        let open_requests = Arc::new(OpenRequests::default());
         let sink = PipelineSink::new::<SinkItem>(
             sink_stream,
             push_manager.clone(),
@@ -872,6 +929,7 @@ where
                 progress,
                 abort_handle,
                 tracking_on,
+                open_requests,
             },
             f,
         )
@@ -988,6 +1046,7 @@ where
             is_transaction: is_atomic,
             is_fenced,
             asking,
+            open: OpenRequest::new(&self.open_requests),
         });
         let send_elapsed = send_start.elapsed();
         let send_warn_threshold = std::cmp::min(timeout / 4, std::time::Duration::from_millis(500));
@@ -1057,6 +1116,12 @@ where
     pub fn kill(&self) {
         self.is_stream_closed.store(true, Ordering::Relaxed);
         self.abort_handle.abort();
+    }
+
+    /// Resolves when every request this connection has taken so far is finished: its reply
+    /// was read, it was dropped unsent, or the connection ended. See [`OpenRequests`].
+    fn requests_finished(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.open_requests.clone().none_open()
     }
 
     /// Records that the server tracks keys for the client-side cache on this connection.
@@ -1503,6 +1568,14 @@ impl ConnectionLike for MultiplexedConnection {
     fn update_push_manager_node_address(&mut self, address: String) {
         MultiplexedConnection::update_push_manager_node_address(self, address);
     }
+
+    fn requests_finished(&self) -> futures_util::future::BoxFuture<'static, ()> {
+        self.pipeline.requests_finished().boxed()
+    }
+
+    fn close_now(&self) {
+        self.kill();
+    }
 }
 impl MultiplexedConnection {
     /// Subscribes to a new channel.
@@ -1771,6 +1844,84 @@ mod tests {
         let mut command = crate::cmd("GET");
         command.arg(key).set_fenced(fenced).set_asking(true);
         command
+    }
+
+    /// Whether `requests_finished` of `connection` resolves within a short wait.
+    async fn requests_finished_now(connection: &MultiplexedConnection) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            crate::aio::ConnectionLike::requests_finished(connection),
+        )
+        .await
+        .is_ok()
+    }
+
+    fn get(key: &str) -> Cmd {
+        let mut command = crate::cmd("GET");
+        command.arg(key);
+        command
+    }
+
+    /// With no request taken, the connection's requests are finished.
+    #[tokio::test]
+    async fn test_requests_finished_without_requests() {
+        let (connection, _command_rx, _response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        assert!(requests_finished_now(&connection).await);
+        driver.abort();
+    }
+
+    /// A request whose caller gave up on it (its response timeout passed) is still open until
+    /// its reply is read: the server may still apply it.
+    #[tokio::test]
+    async fn test_requests_finished_waits_for_the_reply_of_a_request_whose_caller_left() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_millis(100)).await;
+
+        let caller = connection.clone();
+        let result = caller.send_packed_command(&get("k")).await;
+        assert!(
+            result.as_ref().is_err_and(|error| error.is_timeout()),
+            "{result:?}"
+        );
+        command_rx.recv().await.expect("the request was written");
+        assert!(
+            !requests_finished_now(&connection).await,
+            "finished before the reply was read"
+        );
+
+        let finished = tokio::spawn(crate::aio::ConnectionLike::requests_finished(&connection));
+        response_tx
+            .try_send(Ok(Value::BulkString(b"v".to_vec().into())))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("not finished after the reply was read")
+            .unwrap();
+        driver.abort();
+    }
+
+    /// Killing the connection finishes its requests: none of them can reach the server any
+    /// more.
+    #[tokio::test]
+    async fn test_requests_finished_when_the_connection_is_killed() {
+        let (connection, mut command_rx, _response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+
+        let caller = connection.clone();
+        let request = tokio::spawn(async move { caller.send_packed_command(&get("k")).await });
+        command_rx.recv().await.expect("the request was written");
+        assert!(!requests_finished_now(&connection).await);
+
+        crate::aio::ConnectionLike::close_now(&connection);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::aio::ConnectionLike::requests_finished(&connection),
+        )
+        .await
+        .expect("not finished after the connection was killed");
+        assert!(request.await.unwrap().is_err());
+        driver.abort();
     }
 
     /// A command sent with `ASKING` is one write; the reply to `ASKING` (and the fence's
