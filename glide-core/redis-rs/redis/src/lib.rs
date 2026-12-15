@@ -359,6 +359,9 @@ pub use crate::parser::ValueCodec;
 pub use crate::parser::{parse_redis_value, Parser};
 pub use crate::pipeline::{Pipeline, PipelineRetryStrategy};
 pub use crate::pubsub_synchronizer::PubSubSynchronizer;
+pub use crate::request_mark::{
+    AbandonedRequests, RequestMark, ABANDONED_AFTER_WRITING_ERROR, ABANDONED_REQUEST_ERROR,
+};
 pub use push_manager::{PushInfo, PushManager};
 pub use retry_strategies::RetryStrategy;
 
@@ -483,5 +486,6 @@ mod connection;
 mod parser;
 mod pubsub_synchronizer;
 mod push_manager;
+mod request_mark;
 mod retry_strategies;
 mod types;

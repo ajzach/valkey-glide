@@ -8,6 +8,7 @@ use crate::cmd::Cmd;
 use crate::parser::ValueCodec;
 use crate::pipeline::PipelineRetryStrategy;
 use crate::push_manager::PushManager;
+use crate::request_mark::RequestMark;
 use crate::types::{RedisError, RedisFuture, RedisResult, Value};
 use crate::{cmd, ConnectionInfo, ProtocolVersion, PushKind};
 use ::tokio::{
@@ -265,6 +266,9 @@ struct PipelineMessage<S> {
     is_transaction: bool,
     is_fenced: bool,
     asking: bool,
+    // The mark of the request of a caller that the message was sent for. If the caller gave
+    // the request up, the message is not written.
+    mark: Option<RequestMark>,
 }
 
 /// Wrapper around a `Stream + Sink` where each item sent through the `Sink` results in one or more
@@ -672,6 +676,7 @@ where
             is_transaction,
             is_fenced,
             asking,
+            mark,
         }: PipelineMessage<SinkItem>,
     ) -> Result<(), Self::Error> {
         // A message was pulled from the channel into the sink, so a channel slot
@@ -710,7 +715,37 @@ where
             return Err(());
         }
 
-        match self_.sink_stream.start_send(input) {
+        let written = match &mark {
+            // A request that its caller may give up is queued for writing only if the caller
+            // has not, and only while the request lasts. This is the one place where a
+            // request enters the write queue of the connection, and requests enter it in the
+            // order they were handed to the connection. So once a caller is told that it
+            // gave a request up, what was queued of it is ahead of whatever the caller sends
+            // next, and the rest stops here. So does what a cluster connection handed over
+            // for a request that ended before the queue took it.
+            //
+            // What the queue already holds or the socket already took is not looked at
+            // again. The queue takes commands until it holds more than
+            // `VECTORED_SINK_HIGH_WATERMARK` bytes, so with a node that does not read, what
+            // is in it is delivered when the node reads again, also if its caller gave the
+            // request up meanwhile.
+            Some(mark) => {
+                let sink_stream = self_.sink_stream;
+                match mark.write_unless_abandoned(|| sink_stream.start_send(input)) {
+                    Some(written) => written,
+                    None => {
+                        // The sender of the message still awaits an answer. This one is not
+                        // retried and does not look like a failure of the connection, which
+                        // goes on with the messages that follow. It says that the request
+                        // was not sent only if no part of the request was written.
+                        let _ = output.send(Err(mark.rejection_by_what_was_written()));
+                        return Ok(());
+                    }
+                }
+            }
+            None => self_.sink_stream.start_send(input),
+        };
+        match written {
             Ok(()) => {
                 let response_aggregate =
                     ResponseAggregate::new(pipeline_response_count, is_transaction);
@@ -887,8 +922,17 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
-            .await
+        self.send_recv(
+            item,
+            None,
+            timeout,
+            true,
+            is_fenced,
+            is_blocking,
+            false,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -903,6 +947,8 @@ where
         is_blocking: bool,
         // The input starts with `ASKING`, whose reply is discarded.
         asking: bool,
+        // The mark of the request of a caller that the input is sent for.
+        mark: Option<RequestMark>,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -988,6 +1034,7 @@ where
             is_transaction: is_atomic,
             is_fenced,
             asking,
+            mark,
         });
         let send_elapsed = send_start.elapsed();
         let send_warn_threshold = std::cmp::min(timeout / 4, std::time::Duration::from_millis(500));
@@ -1152,11 +1199,13 @@ impl MultiplexedConnection {
             .await?;
 
         let driver = {
-            let auth = setup_connection(
+            // The handshake of a connection is not part of a request, also when the
+            // connection is opened while one is served: nobody gives it up half way.
+            let auth = RequestMark::outside_of_a_request(setup_connection(
                 &connection_info.redis,
                 &mut con,
                 glide_connection_options.discover_az,
-            );
+            ));
 
             futures_util::pin_mut!(auth);
 
@@ -1272,6 +1321,7 @@ impl MultiplexedConnection {
                 cmd.is_fenced(),
                 cmd.is_blocking(),
                 cmd.is_asking(),
+                RequestMark::of_this_task(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1312,6 +1362,7 @@ impl MultiplexedConnection {
                 false,
                 false,
                 cmd.is_asking(),
+                RequestMark::of_this_task(),
             )
             .await;
 
@@ -3408,5 +3459,461 @@ mod tests {
         assert!(sink.queue.is_empty());
         assert_eq!(sink.queued_bytes, 0);
         assert_eq!(sink.writer, expected);
+    }
+
+    // ---- A request that its caller gave up (`RequestMark::abandon`) is not written.
+
+    /// The command `name key`, and the mark of the request `id` of `requests`, to send the
+    /// command under.
+    fn command_and_mark(
+        name: &str,
+        key: &str,
+        requests: &Arc<crate::AbandonedRequests>,
+        id: u64,
+    ) -> (Cmd, RequestMark) {
+        let mut command = crate::cmd(name);
+        command.arg(key);
+        (command, RequestMark::new(requests, id))
+    }
+
+    /// The bytes that reached the socket.
+    fn bytes_of(written: crate::cmd::SendBuf) -> Vec<u8> {
+        match written {
+            crate::cmd::SendBuf::Contiguous(bytes) => bytes,
+            crate::cmd::SendBuf::Segmented(_) => panic!("the commands of these tests are small"),
+        }
+    }
+
+    fn assert_is_rejection(error: &RedisError) {
+        assert_eq!(error.kind(), crate::ErrorKind::ClientError, "{error}");
+        assert!(
+            error.to_string().contains(crate::ABANDONED_REQUEST_ERROR),
+            "{error}"
+        );
+        // Not retried, and not a failure of the connection: nothing reconnects.
+        assert!(matches!(
+            error.retry_method(),
+            crate::types::RetryMethod::NoRetry
+        ));
+        assert!(!error.is_connection_dropped(), "{error}");
+        assert!(!error.is_io_error(), "{error}");
+    }
+
+    /// Sends `command`, answers it with `reply` once it is written, and returns its result
+    /// and the bytes that were written.
+    async fn send_and_answer(
+        connection: &MultiplexedConnection,
+        command: &Cmd,
+        command_rx: &mut mpsc::UnboundedReceiver<crate::cmd::SendBuf>,
+        response_tx: &mut futures_mpsc::Sender<RedisResult<Value>>,
+        reply: Value,
+    ) -> (RedisResult<Value>, Vec<u8>) {
+        let answering = async {
+            let written = command_rx.recv().await.unwrap();
+            response_tx.try_send(Ok(reply)).unwrap();
+            bytes_of(written)
+        };
+        tokio::join!(connection.send_packed_command(command), answering)
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_before_it_is_sent_is_not_written() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let requests = crate::AbandonedRequests::new();
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+        mark.abandon();
+
+        let error = mark
+            .scope(connection.send_packed_command(&set))
+            .await
+            .unwrap_err();
+        assert_is_rejection(&error);
+        assert!(command_rx.try_recv().is_err());
+
+        // The connection goes on with the next request.
+        let mut get = crate::cmd("GET");
+        get.arg("key");
+        let (result, written) = send_and_answer(
+            &connection,
+            &get,
+            &mut command_rx,
+            &mut response_tx,
+            Value::Nil,
+        )
+        .await;
+        assert_eq!(result.unwrap(), Value::Nil);
+        assert_eq!(written, get.get_packed_command());
+        assert!(command_rx.try_recv().is_err());
+        driver.abort();
+    }
+
+    /// A request wrote a part and its caller gave it up after that. The next part of it is
+    /// not written, and its answer does not say that the request was not sent: the part
+    /// that was written may have taken effect.
+    #[tokio::test]
+    async fn a_part_given_up_after_another_part_was_written_is_not_answered_as_not_sent() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let requests = crate::AbandonedRequests::new();
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+
+        let error = mark
+            .clone()
+            .scope(async {
+                let (result, written) = send_and_answer(
+                    &connection,
+                    &set,
+                    &mut command_rx,
+                    &mut response_tx,
+                    Value::Okay,
+                )
+                .await;
+                assert_eq!(result.unwrap(), Value::Okay);
+                assert_eq!(written, set.get_packed_command());
+                mark.abandon();
+                connection.send_packed_command(&set).await.unwrap_err()
+            })
+            .await;
+        assert_eq!(error.kind(), crate::ErrorKind::ClientError, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(crate::ABANDONED_AFTER_WRITING_ERROR),
+            "{error}"
+        );
+        assert!(!error.contains(crate::ABANDONED_REQUEST_ERROR), "{error}");
+        assert!(command_rx.try_recv().is_err());
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_after_it_is_handed_over_and_before_it_is_written_is_not_written() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let requests = crate::AbandonedRequests::new();
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+
+        let sending = mark.clone().scope(connection.send_packed_command(&set));
+        tokio::pin!(sending);
+        // Polled once: the request is in the channel of the connection, whose writer has not
+        // run since.
+        assert!(futures::poll!(sending.as_mut()).is_pending());
+        assert!(command_rx.try_recv().is_err());
+        mark.abandon();
+
+        let error = sending.await.unwrap_err();
+        assert_is_rejection(&error);
+        assert!(command_rx.try_recv().is_err());
+
+        let mut get = crate::cmd("GET");
+        get.arg("key");
+        let (result, written) = send_and_answer(
+            &connection,
+            &get,
+            &mut command_rx,
+            &mut response_tx,
+            Value::Nil,
+        )
+        .await;
+        assert_eq!(result.unwrap(), Value::Nil);
+        assert_eq!(written, get.get_packed_command());
+        assert!(command_rx.try_recv().is_err());
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_written_before_it_is_given_up_is_ahead_of_the_next_one() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let requests = crate::AbandonedRequests::new();
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+
+        let sending = mark.clone().scope(connection.send_packed_command(&set));
+        tokio::pin!(sending);
+        assert!(futures::poll!(sending.as_mut()).is_pending());
+        // The writer runs: the request is written, and then its caller gives it up.
+        let first_written = bytes_of(command_rx.recv().await.unwrap());
+        mark.abandon();
+
+        let mut get = crate::cmd("GET");
+        get.arg("key");
+        let getting = connection.send_packed_command(&get);
+        tokio::pin!(getting);
+        assert!(futures::poll!(getting.as_mut()).is_pending());
+        let second_written = bytes_of(command_rx.recv().await.unwrap());
+
+        assert_eq!(first_written, set.get_packed_command());
+        assert_eq!(second_written, get.get_packed_command());
+        // Each gets its own reply: the write was sent, so it is answered as any other.
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        response_tx.try_send(Ok(Value::Nil)).unwrap();
+        assert_eq!(sending.await.unwrap(), Value::Okay);
+        assert_eq!(getting.await.unwrap(), Value::Nil);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_while_it_waits_for_room_in_the_connection_is_not_written() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(8);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        // Room for one request, and a writer that does not run yet.
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let requests = crate::AbandonedRequests::new();
+        let ping = crate::cmd("PING");
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+        let timeout = Duration::from_secs(5);
+
+        let first = pipeline.send_recv(
+            crate::cmd::SendBuf::Contiguous(ping.get_packed_command()),
+            None,
+            timeout,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        tokio::pin!(first);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let waiting = pipeline.send_recv(
+            crate::cmd::SendBuf::Contiguous(set.get_packed_command()),
+            None,
+            timeout,
+            true,
+            false,
+            false,
+            false,
+            Some(mark.clone()),
+        );
+        tokio::pin!(waiting);
+        // No room: it waits for it.
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        mark.abandon();
+
+        // The writer starts, and makes room.
+        let driver = tokio::spawn(driver);
+        let written = bytes_of(command_rx.recv().await.unwrap());
+        assert_eq!(written, ping.get_packed_command());
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        assert_eq!(first.await.unwrap(), Value::Okay);
+
+        let error = waiting.await.unwrap_err();
+        assert_is_rejection(&error);
+        assert!(command_rx.try_recv().is_err());
+        driver.abort();
+    }
+
+    /// Many writes, each given up by its caller at some point of its way while the
+    /// connection works on several threads, and each followed by a read of the same caller.
+    /// Whatever the point, a write that reaches the socket reaches it before that read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_given_up_is_never_written_after_what_its_caller_sends_next() {
+        const ROUNDS: u64 = 3000;
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(60)).await;
+        // Answers whatever is written, and keeps it in the order it was written.
+        let server = tokio::spawn(async move {
+            let mut written = Vec::new();
+            while let Some(bytes) = command_rx.recv().await {
+                written.push(bytes_of(bytes));
+                if futures::SinkExt::send(&mut response_tx, Ok(Value::Okay))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            written
+        });
+
+        let requests = crate::AbandonedRequests::new();
+        let mut rounds = Vec::new();
+        for round in 0..ROUNDS {
+            let connection = connection.clone();
+            let requests = requests.clone();
+            rounds.push(tokio::spawn(async move {
+                let key = format!("key-{round}");
+                let (set, mark) = command_and_mark("SET", &key, &requests, round);
+                let writer = {
+                    let connection = connection.clone();
+                    tokio::spawn(mark.clone().scope(async move {
+                        let _ = connection.send_packed_command(&set).await;
+                    }))
+                };
+                // The caller gives the write up a little later each round, and then reads.
+                for _ in 0..(round % 5) {
+                    tokio::task::yield_now().await;
+                }
+                mark.abandon();
+                let mut get = crate::cmd("GET");
+                get.arg(&key);
+                connection.send_packed_command(&get).await.unwrap();
+                writer.await.unwrap();
+            }));
+        }
+        for round in rounds {
+            round.await.unwrap();
+        }
+        drop(connection);
+        driver.abort();
+        let written = server.await.unwrap();
+
+        let position: std::collections::HashMap<&[u8], usize> = written
+            .iter()
+            .enumerate()
+            .map(|(position, bytes)| (bytes.as_slice(), position))
+            .collect();
+        let mut writes_that_went_out = 0;
+        for round in 0..ROUNDS {
+            let key = format!("key-{round}");
+            let mut set = crate::cmd("SET");
+            set.arg(&key);
+            let mut get = crate::cmd("GET");
+            get.arg(&key);
+            let read_at = position[get.get_packed_command().as_slice()];
+            if let Some(written_at) = position.get(set.get_packed_command().as_slice()) {
+                writes_that_went_out += 1;
+                assert!(
+                    *written_at < read_at,
+                    "the write of {key} went out after the read that followed it"
+                );
+            }
+        }
+        // Both happen, or the test proves nothing: some writes went out before their caller
+        // gave them up, and some did not go out.
+        assert!(writes_that_went_out > 0, "no write went out");
+        assert!(writes_that_went_out < ROUNDS, "every write went out");
+    }
+
+    // ---- A part of a request that is over (`RequestMark::scope`) is not written either.
+
+    /// A cluster connection hands a part of a request to the connection of a node, and goes
+    /// on waiting for its reply after the request ended: the part took the mark while the
+    /// request ran. This ends the request before the writer of the connection gets to the
+    /// part, with its caller having given it up or not and with its owner having forgotten
+    /// it or not, and returns whether the part reached the socket once the writer ran.
+    async fn a_part_is_written_after_its_request_ended(given_up: bool, forgotten: bool) -> bool {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let requests = crate::AbandonedRequests::new();
+        let (set, mark) = command_and_mark("SET", "key", &requests, 1);
+
+        let mut sending = Box::pin(connection.send_packed_command(&set));
+        // Polled once, as part of the request: the part is in the channel of the connection,
+        // whose writer has not run since. The request ends right after.
+        let handed_over = mark
+            .clone()
+            .scope(async { futures::poll!(sending.as_mut()) })
+            .await;
+        assert!(handed_over.is_pending());
+        assert!(command_rx.try_recv().is_err());
+        if given_up {
+            mark.abandon();
+        }
+        if forgotten {
+            requests.forget(1);
+            assert!(requests.is_empty());
+        }
+
+        // The writer runs.
+        settle().await;
+        let written = command_rx.try_recv().is_ok();
+        if !written {
+            // Whoever waits for the reply gets the answer of a part that was not sent, and
+            // the connection goes on with the next request.
+            assert_is_rejection(&sending.await.unwrap_err());
+            let mut get = crate::cmd("GET");
+            get.arg("key");
+            let (result, bytes) = send_and_answer(
+                &connection,
+                &get,
+                &mut command_rx,
+                &mut response_tx,
+                Value::Nil,
+            )
+            .await;
+            assert_eq!(result.unwrap(), Value::Nil);
+            assert_eq!(bytes, get.get_packed_command());
+        }
+        driver.abort();
+        written
+    }
+
+    /// The caller gave the request up, the request ended and its owner forgot it, as a
+    /// binding does when the task of a request ends. Forgetting it does not let the part
+    /// that a connection still holds go out.
+    #[tokio::test]
+    async fn a_part_is_not_written_after_its_request_was_given_up_and_forgotten() {
+        assert!(!a_part_is_written_after_its_request_ended(true, true).await);
+    }
+
+    /// The request ended and nobody gave it up, as when a client stops waiting for a
+    /// request that takes longer than its timeout, or when a command with partial results
+    /// stops waiting for a node. Nobody waits for the part, and it is not written.
+    #[tokio::test]
+    async fn a_part_is_not_written_after_its_request_ended_although_nobody_gave_it_up() {
+        assert!(!a_part_is_written_after_its_request_ended(false, false).await);
+        assert!(!a_part_is_written_after_its_request_ended(false, true).await);
+    }
+
+    /// The same part while the notice of its caller is still there: it is not written, as
+    /// before a request could be over.
+    #[tokio::test]
+    async fn a_part_is_not_written_after_its_request_was_given_up_and_not_forgotten() {
+        assert!(!a_part_is_written_after_its_request_ended(true, false).await);
+    }
+
+    /// The handshake of a connection is not part of a request, also when the connection is
+    /// opened while one is served: it goes out although the caller gave the request up.
+    #[tokio::test]
+    async fn the_handshake_of_a_connection_is_not_part_of_the_request_that_opens_it() {
+        use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client_side, mut node_side) = ::tokio::io::duplex(1024);
+        // A node that answers `+OK` to each command and keeps what it got. No argument of
+        // the commands of this test has a `*`, so each one marks the start of a command.
+        let node = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(read @ 1..) = node_side.read(&mut chunk).await {
+                got.extend_from_slice(&chunk[..read]);
+                for _ in chunk[..read].iter().filter(|byte| **byte == b'*') {
+                    if node_side.write_all(b"+OK\r\n").await.is_err() {
+                        return got;
+                    }
+                }
+            }
+            got
+        });
+        // A connection that selects a database in its handshake.
+        let info = ConnectionInfo {
+            addr: crate::ConnectionAddr::Tcp("node".to_string(), 6379),
+            redis: crate::RedisConnectionInfo {
+                db: 3,
+                ..Default::default()
+            },
+        };
+        let requests = crate::AbandonedRequests::new();
+        let mark = RequestMark::new(&requests, 1);
+        mark.abandon();
+
+        let opened = mark
+            .scope(MultiplexedConnection::new_with_response_timeout(
+                &info,
+                client_side,
+                Duration::from_secs(5),
+                GlideConnectionOptions::default(),
+            ))
+            .await;
+
+        let (connection, writer) = opened.expect("the handshake is not part of the request");
+        assert_eq!(connection.get_db(), 3);
+        drop(connection);
+        drop(writer);
+        let got = node.await.unwrap();
+        assert!(String::from_utf8_lossy(&got).contains("SELECT"));
     }
 }
