@@ -187,6 +187,20 @@ message ConnectionRequest {
     optional string credential_provider_key = 35;
     optional RdmaConfig rdma_config = 36;
     bool search_coordinator = 37;
+    // A caller may stop waiting for a write, for instance because a deadline passed. A
+    // binding that returns to such a caller tells the core first (`abandon_request` of the
+    // client): what was not sent of the write by then is never sent, and what was sent went
+    // out before anything that the caller sends next. A caller that leaves without its
+    // binding knowing, as by cancelling the future of a call of the Java client, gets no
+    // such guarantee: a later read may return the value from before that write, and the
+    // write may be applied afterwards.
+    // A binding that closes a client whose requests may go on after that gives up every
+    // request of the client first (`abandon_every_request` of the client). What was not
+    // sent of a write by then is never sent. A write that was sent, and whose caller still
+    // waits for it, ends as it would have, with its reply or its error, unless it would
+    // have to be sent again or redirected, or only a part of it was sent: then it ends with
+    // an error that says that what was sent may have taken effect and that the rest is not
+    // sent.
     optional bool caller_awaits_each_reply = 38;
 }
 

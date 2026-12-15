@@ -7,6 +7,7 @@ import connection_request.ConnectionRequestOuterClass;
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
 import glide.api.models.configuration.AddressResolver;
+import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
 import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.BaseClientConfiguration;
 import glide.api.models.configuration.ClientCircuitBreakerConfiguration;
@@ -670,5 +671,66 @@ public class ConnectionManagerTest {
         IllegalArgumentException error =
                 assertThrows(IllegalArgumentException.class, () -> ClientPool.create(poolConfig));
         assertTrue(error.getMessage().contains("custom address resolver"), error.getMessage());
+    }
+
+    private static GlideClusterClientConfiguration clusterConfigWithCallerAwaitsEachReply(
+            boolean enabled) {
+        return GlideClusterClientConfiguration.builder()
+                .advancedConfiguration(
+                        AdvancedGlideClusterClientConfiguration.builder()
+                                .callerAwaitsEachReply(enabled)
+                                .build())
+                .build();
+    }
+
+    /** What the user turns on reaches the core as {@code caller_awaits_each_reply}. */
+    @Test
+    void buildConnectionRequest_sendsCallerAwaitsEachReplyWhenTheUserTurnsItOn() {
+        ConnectionRequestOuterClass.ConnectionRequest request =
+                ConnectionManager.buildConnectionRequest(clusterConfigWithCallerAwaitsEachReply(true));
+
+        assertTrue(request.hasCallerAwaitsEachReply(), "caller_awaits_each_reply is sent");
+        assertTrue(request.getCallerAwaitsEachReply(), "caller_awaits_each_reply");
+    }
+
+    /**
+     * Off unless the user asks: a call of this client returns a future, so nothing but the user can
+     * promise that the callers wait for each reply. Both a configuration that never mentions the
+     * option and one that turns it off leave the field out, and the core then keeps the order.
+     */
+    @Test
+    void buildConnectionRequest_leavesCallerAwaitsEachReplyUnsetUnlessTurnedOn() {
+        ConnectionRequestOuterClass.ConnectionRequest byDefault =
+                ConnectionManager.buildConnectionRequest(GlideClusterClientConfiguration.builder().build());
+        ConnectionRequestOuterClass.ConnectionRequest turnedOff =
+                ConnectionManager.buildConnectionRequest(clusterConfigWithCallerAwaitsEachReply(false));
+
+        assertFalse(
+                AdvancedGlideClusterClientConfiguration.builder().build().isCallerAwaitsEachReply(),
+                "the option is off by default");
+        assertFalse(byDefault.hasCallerAwaitsEachReply(), "unset by default");
+        assertFalse(byDefault.getCallerAwaitsEachReply(), "reads as false by default");
+        assertFalse(turnedOff.hasCallerAwaitsEachReply(), "unset when turned off");
+    }
+
+    /** A standalone client has no such option, and its request never carries the field. */
+    @Test
+    void buildConnectionRequest_neverSendsCallerAwaitsEachReplyForAStandaloneClient() {
+        ConnectionRequestOuterClass.ConnectionRequest request =
+                ConnectionManager.buildConnectionRequest(GlideClientConfiguration.builder().build());
+
+        assertFalse(request.hasCallerAwaitsEachReply(), "a standalone request leaves it unset");
+    }
+
+    /** The clients of a pool make the same promise as a client created directly. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void clientPoolSerialization_carriesCallerAwaitsEachReply(boolean enabled) throws Exception {
+        ConnectionRequestOuterClass.ConnectionRequest request =
+                ConnectionRequestOuterClass.ConnectionRequest.parseFrom(
+                        poolBytes(clusterConfigWithCallerAwaitsEachReply(enabled)));
+
+        assertEquals(enabled, request.hasCallerAwaitsEachReply(), "pooled caller_awaits_each_reply");
+        assertEquals(enabled, request.getCallerAwaitsEachReply(), "pooled caller_awaits_each_reply");
     }
 }

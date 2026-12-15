@@ -484,6 +484,11 @@ public class ConnectionManager {
                                     .setDurationInSec(manualInterval.getDurationInSec())
                                     .build());
                 }
+                // Only the user can promise it: a call of this client returns a future, so the
+                // client cannot know whether a caller waited for a reply before the next command.
+                if (advancedConfig.isCallerAwaitsEachReply()) {
+                    requestBuilder.setCallerAwaitsEachReply(true);
+                }
             }
             if (clusterConfig.getRecoveryRequestsQueueSize() != null) {
                 requestBuilder.setRecoveryRequestsQueueSize(clusterConfig.getRecoveryRequestsQueueSize());

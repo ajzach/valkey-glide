@@ -289,6 +289,9 @@ public interface StringBaseCommands {
      *     call will return the first encountered error, even though some requests may have succeeded
      *     while others did not. If this behavior impacts your application logic, consider splitting
      *     the request into sub-requests per slot to ensure atomicity.
+     *     <p>A cluster client created with <code>callerAwaitsEachReply</code> may send this command
+     *     ahead of earlier commands whose futures have not completed yet; see {@link
+     *     glide.api.models.configuration.AdvancedGlideClusterClientConfiguration}.
      * @see <a href="https://valkey.io/commands/mget/">valkey.io</a> for details.
      * @param keys A list of keys to retrieve values for.
      * @return An array of values corresponding to the provided <code>keys</code>.<br>
@@ -311,6 +314,9 @@ public interface StringBaseCommands {
      *     call will return the first encountered error, even though some requests may have succeeded
      *     while others did not. If this behavior impacts your application logic, consider splitting
      *     the request into sub-requests per slot to ensure atomicity.
+     *     <p>A cluster client created with <code>callerAwaitsEachReply</code> may send this command
+     *     ahead of earlier commands whose futures have not completed yet; see {@link
+     *     glide.api.models.configuration.AdvancedGlideClusterClientConfiguration}.
      * @see <a href="https://valkey.io/commands/mget/">valkey.io</a> for details.
      * @param keys A list of keys to retrieve values for.
      * @return An array of values corresponding to the provided <code>keys</code>.<br>
