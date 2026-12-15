@@ -54,6 +54,7 @@ struct BuilderParams {
     cache: Option<Arc<dyn GlideCache>>,
     server_assisted_cache: bool,
     search_coordinator: bool,
+    caller_awaits_each_reply: bool,
     #[cfg(feature = "rdma")]
     rdma_fabric: Option<glide_rdma::RdmaFabric>,
     address_resolver: Option<Arc<dyn AddressResolver>>,
@@ -165,6 +166,10 @@ pub struct ClusterParams {
     pub(crate) cache: Option<Arc<dyn GlideCache>>,
     pub(crate) server_assisted_cache: bool,
     pub(crate) search_coordinator: bool,
+    /// Whether the callers of the client do not rely on the order of a request with respect
+    /// to a request whose reply they have not received. See
+    /// [`ClusterClientBuilder::caller_awaits_each_reply`].
+    pub(crate) caller_awaits_each_reply: bool,
     #[cfg(feature = "rdma")]
     pub(crate) rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Optional callback for resolving addresses before connection.
@@ -213,6 +218,7 @@ impl ClusterParams {
             cache: value.cache,
             server_assisted_cache: value.server_assisted_cache,
             search_coordinator: value.search_coordinator,
+            caller_awaits_each_reply: value.caller_awaits_each_reply,
             #[cfg(feature = "rdma")]
             rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
@@ -251,6 +257,7 @@ impl ClusterParams {
             cache: None,
             server_assisted_cache: false,
             search_coordinator: false,
+            caller_awaits_each_reply: false,
             #[cfg(feature = "rdma")]
             rdma_fabric: None,
             address_resolver: None,
@@ -665,6 +672,20 @@ impl ClusterClientBuilder {
     /// queries are routed to a random shard instead of the shard owning the index name.
     pub fn search_coordinator(mut self, present: bool) -> ClusterClientBuilder {
         self.builder_params.search_coordinator = present;
+        self
+    }
+
+    /// Sets whether the callers of the client do not rely on the order of a request with
+    /// respect to a request whose reply they have not received. A language binding whose
+    /// calls return when the reply has arrived can promise that. Off by default.
+    ///
+    /// The cluster connection keeps the order of the requests it is handed, also of those
+    /// that were not answered yet. With this set, a multi-slot `MGET` is sent from the task
+    /// of its caller, without the queue of the cluster driver, and it may reach its nodes
+    /// before a request that was made earlier and still waits in that queue, such as one
+    /// whose caller stopped waiting for it.
+    pub fn caller_awaits_each_reply(mut self, enabled: bool) -> ClusterClientBuilder {
+        self.builder_params.caller_awaits_each_reply = enabled;
         self
     }
 

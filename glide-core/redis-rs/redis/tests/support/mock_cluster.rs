@@ -33,6 +33,14 @@ const ASKING_COMMAND: &[u8] = b"*1\r\n$6\r\nASKING\r\n";
 
 std::thread_local! {
     static ASKED_IN_SAME_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POSITION_IN_PIPELINE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The position, in the pipeline it came in, of the command the handler is answering, or
+/// `None` if the command came as a request of its own.
+pub fn position_in_pipeline() -> Option<usize> {
+    POSITION_IN_PIPELINE.with(|position| position.get())
 }
 
 /// Whether the command the handler is answering came in the same write as `ASKING`, right
@@ -429,29 +437,36 @@ impl aio::ConnectionLike for MockConnection {
         count: usize,
         _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
     ) -> RedisFuture<'a, Vec<Value>> {
-        // Process each command in the pipeline through the handler
-        let handler = self.handler.clone();
-        let port = self.port;
-
         // Answers each command from `offset` through the handler. `MULTI`, `EXEC` and
         // `ASKING` are not modelled: for an atomic pipeline `offset` is `len + 1`, so this
         // answers nothing and returns an empty result.
-        let result = pipeline
-            .cmd_iter()
-            .skip(offset)
-            .take(count)
-            .map(|cmd| match (handler)(&cmd.get_packed_command(), port) {
+        let mut results = Vec::new();
+        for (position, cmd) in pipeline.cmd_iter().skip(offset).take(count).enumerate() {
+            let packed_cmd = cmd.get_packed_command();
+            POSITION_IN_PIPELINE.with(|current| current.set(Some(position)));
+            let answer = (self.handler)(&packed_cmd, self.port);
+            POSITION_IN_PIPELINE.with(|current| current.set(None));
+            match answer {
                 // Handler didn't specify a response, use default
-                Ok(()) => Ok(Value::Nil),
-                Err(Ok(value)) => Ok(value),
-                // An I/O error fails the whole pipeline, as on a real connection:
-                // the caller can't tell which commands the server got.
-                Err(Err(err)) if err.is_io_error() => Err(err),
-                // Any other error is that command's reply.
-                Err(Err(err)) => Ok(Value::ServerError(err.into())),
-            })
-            .collect::<RedisResult<Vec<Value>>>();
-        Box::pin(future::ready(result))
+                Ok(()) => results.push(Value::Nil),
+                Err(Ok(value)) => results.push(value),
+                // A failure of the connection fails the whole pipeline, as it does on a real
+                // connection.
+                Err(Err(err))
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::IoError
+                            | ErrorKind::FatalSendError
+                            | ErrorKind::FatalReceiveError
+                    ) =>
+                {
+                    return Box::pin(future::ready::<RedisResult<Vec<Value>>>(Err(err)));
+                }
+                // Any other error is the reply to this command.
+                Err(Err(err)) => results.push(Value::ServerError(err.into())),
+            }
+        }
+        Box::pin(future::ready(Ok(results)))
     }
 
     fn get_db(&self) -> i64 {

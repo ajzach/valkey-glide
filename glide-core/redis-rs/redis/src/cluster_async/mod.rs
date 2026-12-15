@@ -375,10 +375,10 @@ where
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
-        // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
-        // of it.
-        let first_attempt_error = match self.route_on_fast_path(cmd, &routing).await {
-            Ok(value) => return Ok(value),
+        // An attempt from this task sends the caller's command as it is: only the event loop
+        // needs an `Arc` of it.
+        let first_attempt_error = match self.route_from_caller_task(cmd, &routing, None).await {
+            Ok(result) => return result,
             Err(first_attempt_error) => first_attempt_error,
         };
         self.route_on_event_loop(Arc::new(cmd.clone()), routing, None, first_attempt_error)
@@ -398,12 +398,46 @@ where
         fan_out_deadline: Option<std::time::Instant>,
     ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
-        let first_attempt_error = match self.route_on_fast_path(&cmd, &routing).await {
-            Ok(value) => return Ok(value),
+        let first_attempt_error = match self
+            .route_from_caller_task(&cmd, &routing, fan_out_deadline)
+            .await
+        {
+            Ok(result) => return result,
             Err(first_attempt_error) => first_attempt_error,
         };
         self.route_on_event_loop(cmd, routing, fan_out_deadline, first_attempt_error)
             .await
+    }
+
+    /// The first attempt of a command, made from the task of its caller without the event
+    /// loop, if one of the two that exist applies: a multi-slot `MGET` of a client whose
+    /// callers await each reply ([`Self::multi_slot_mget_from_caller_task`]), or a command
+    /// for a single node whose connection is at hand ([`Self::route_on_fast_path`]). The two
+    /// do not overlap: the first is for a route to several nodes, the second for a route to
+    /// one.
+    ///
+    /// `Ok` is the outcome of the command: nothing is left for the event loop. `Err` is what
+    /// the event loop takes the request with: the error of the single-node attempt, or `None`
+    /// if nothing was sent from here.
+    async fn route_from_caller_task(
+        &mut self,
+        cmd: &Cmd,
+        routing: &cluster_routing::RoutingInfo,
+        fan_out_deadline: Option<std::time::Instant>,
+    ) -> Result<RedisResult<Value>, Option<(OperationTarget, RedisError)>> {
+        // A multi-slot `MGET` makes its first attempt from this task, without the driver.
+        // `None` means that nothing was sent, and the command goes to the driver as always.
+        if fan_out_deadline.is_none() {
+            if let RoutingInfo::MultiNode((multi_node, response_policy)) = routing {
+                if let Some(result) = self
+                    .multi_slot_mget_from_caller_task(cmd, multi_node, *response_policy)
+                    .await
+                {
+                    return Ok(result);
+                }
+            }
+        }
+        self.route_on_fast_path(cmd, routing).await.map(Ok)
     }
 
     /// Sends `cmd` from the caller's task if the fast path below applies. Returns the reply, or
@@ -516,6 +550,196 @@ where
                 Response::Single(value) => value,
                 Response::ClusterScanResult(..) | Response::Multiple(_) => unreachable!(),
             })
+    }
+
+    /// Makes the first attempt of a multi-slot `MGET` from the task of the caller: the
+    /// sub-commands of the slots of each node go to that node's connection as one pipeline,
+    /// and the replies are awaited here. The cluster driver takes no part in it, so the
+    /// command does not wait for the driver's turn and the driver handles no request for it.
+    ///
+    /// Only for a client whose language binding promises that a caller does not rely on the
+    /// order of a request with respect to a request whose reply it has not received
+    /// (`ClusterParams::caller_awaits_each_reply`). The driver keeps the order of the
+    /// requests it is handed, also of those that were not answered yet, and a command sent
+    /// from here overtakes a request that still waits for the driver: a `SET` followed by
+    /// an `MGET` of the same key, without waiting for the reply to the `SET`, can return
+    /// the old value. That includes a request that its caller gave up on, for instance
+    /// because a deadline of the caller passed, and that the driver still holds.
+    ///
+    /// Returns `None` if nothing was sent and the command has to go through the driver: the
+    /// client is not such a client, the command is not such an `MGET`, client-side caching
+    /// is on, a slot has no connection, a recovery is in progress, the slot map is being
+    /// written, or the lookup of a slot may pick a replica (see `group_multi_slot_by_node`).
+    ///
+    /// A slot whose sub-command got no value, because of an error reply such as `MOVED` or
+    /// `ASK` or because its node's connection failed, is handed to the driver together with
+    /// that failure. The driver takes over from there as if the attempt had been its own: it
+    /// redirects, retries, reconnects or reports the error as it does for a sub-command it
+    /// sent itself, and it does not send the failed attempt again. The slots that got a value
+    /// are not sent again either. So the command ends as it would have through the driver.
+    async fn multi_slot_mget_from_caller_task(
+        &self,
+        cmd: &Cmd,
+        routing: &MultipleNodeRoutingInfo,
+        response_policy: Option<ResponsePolicy>,
+    ) -> Option<RedisResult<Value>> {
+        let MultipleNodeRoutingInfo::MultiSlot((slots, _)) = routing else {
+            return None;
+        };
+        let is_mget = cmd
+            .arg_idx(0)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"MGET"));
+        if !is_mget
+            || !matches!(response_policy, Some(ResponsePolicy::CombineArrays))
+            || cmd.allow_partial_results()
+            || self.sender.is_closed()
+            // As for the single-node fast path (`InnerCore::fast_path_connection`): with
+            // server-assisted client-side caching every request goes through the event loop.
+            // A user of this crate can turn it on without giving a cache.
+            || self.inner_core.server_assisted_cache
+            || !self.inner_core.get_cluster_param(|params| {
+                params.caller_awaits_each_reply && params.cache.is_none()
+            })
+        {
+            return None;
+        }
+        let nodes = group_multi_slot_by_node(&self.inner_core, cmd, slots)?;
+        // As the single-node fast path does (`Self::route_on_fast_path`): a connection whose
+        // shared future was not polled yet, as every connection in the map is until its first
+        // use, is awaited before anything is sent. The map holds established connections
+        // wrapped in a ready future, so the await completes at once. The recovery is read
+        // again after it, which only narrows the same advisory race as the first read: if a
+        // recovery began, nothing was sent, the command is not marked as sent, and the event
+        // loop takes it.
+        let not_polled_yet: Vec<ConnectionFuture<C>> = nodes
+            .iter()
+            .filter(|node| node.conn.peek().is_none())
+            .map(|node| node.conn.clone())
+            .collect();
+        if !not_polled_yet.is_empty() {
+            for conn in not_polled_yet {
+                conn.await;
+            }
+            if self.inner_core.is_in_recovery() {
+                return None;
+            }
+        }
+        // Mark the command as sent for the watchdog diagnostics, as the driver does.
+        cmd.watchdog_phase
+            .store(crate::cmd::PHASE_SENT, Ordering::Release);
+        // Every node is asked at once; each reply is awaited here, in the caller's task.
+        let attempts = future::join_all(nodes.into_iter().map(|node| async move {
+            let mut connection = node.conn.clone().await;
+            let reply = connection
+                .req_packed_commands(&node.pipeline, 0, node.positions.len(), None)
+                .await;
+            (node, reply)
+        }))
+        .await;
+
+        let every_slot_got_a_value = attempts.iter().all(|(node, reply)| {
+            matches!(
+                reply,
+                Ok(values) if values.len() == node.positions.len()
+                    && !values.iter().any(|value| matches!(value, Value::ServerError(_)))
+            )
+        });
+        if every_slot_got_a_value {
+            let mut values: Vec<Option<(Option<String>, Value)>> =
+                (0..slots.len()).map(|_| None).collect();
+            for (node, reply) in attempts {
+                let node_values = reply.unwrap_or_default();
+                for (position, value) in node.positions.into_iter().zip(node_values) {
+                    // Combining the arrays of a multi-slot command does not use the address.
+                    values[position] = Some((None, value));
+                }
+            }
+            let values = values.into_iter().flatten().collect();
+            return Some(ClusterConnInner::<C>::aggregate_resolved_results(
+                values,
+                routing,
+                response_policy,
+            ));
+        }
+
+        // Some slot got no value. The slots that did are kept, and the driver takes over the
+        // others from the failure of this attempt. The replies are then aggregated as the
+        // driver aggregates those of the sub-commands it sends itself.
+        #[allow(clippy::type_complexity)]
+        let mut receivers: Vec<Option<(Option<String>, Receiver<RedisResult<Response>>)>> =
+            (0..slots.len()).map(|_| None).collect();
+        for (node, reply) in attempts {
+            let NodeSubCommands {
+                address,
+                conn,
+                positions,
+                pipeline,
+            } = node;
+            let outcomes: Vec<RedisResult<Value>> = match reply {
+                Ok(values) if values.len() == positions.len() => values
+                    .into_iter()
+                    .map(|value| match value {
+                        Value::ServerError(error) => Err(RedisError::from(error)),
+                        value => Ok(value),
+                    })
+                    .collect(),
+                Ok(_) => positions
+                    .iter()
+                    .map(|_| {
+                        Err(RedisError::from((
+                            ErrorKind::ClientError,
+                            "Expected one response per sub-command",
+                        )))
+                    })
+                    .collect(),
+                Err(error) => {
+                    // The pipeline failed as a whole: each of its sub-commands failed with it.
+                    let mut outcomes: Vec<RedisResult<Value>> = positions
+                        .iter()
+                        .skip(1)
+                        .map(|_| Err(error.clone_mostly("Node request failed")))
+                        .collect();
+                    outcomes.push(Err(error));
+                    outcomes
+                }
+            };
+            for ((position, outcome), sub_command) in
+                positions.into_iter().zip(outcomes).zip(pipeline.cmd_iter())
+            {
+                let (sender, receiver) = oneshot::channel();
+                match outcome {
+                    Ok(value) => {
+                        let _ = sender.send(Ok(Response::Single(value)));
+                    }
+                    Err(error) => {
+                        let _ = self.inner_core.pending_requests_tx.send(PendingRequest {
+                            retry: 0,
+                            first_attempt_failure: Some((
+                                OperationTarget::Node {
+                                    address: address.clone(),
+                                },
+                                error,
+                            )),
+                            sender,
+                            info: RequestInfo {
+                                cmd: CmdArg::Cmd {
+                                    cmd: sub_command.clone(),
+                                    routing: InternalSingleNodeRouting::Connection {
+                                        address: address.clone(),
+                                        conn: conn.clone(),
+                                    }
+                                    .into(),
+                                    fan_out_deadline: None,
+                                },
+                            },
+                        });
+                    }
+                }
+                receivers[position] = Some((Some(address.clone()), receiver));
+            }
+        }
+        let receivers = receivers.into_iter().flatten().collect();
+        Some(ClusterConnInner::<C>::aggregate_results(receivers, routing, response_policy).await)
     }
 
     /// Send commands in `pipeline` to the given `route`. If `route` is [None], it will be computed from `pipeline`.
@@ -1842,6 +2066,9 @@ mod iam_token_refresh_tests {
 
 struct PendingRequest<C> {
     retry: u32,
+    /// The failure of a first attempt that the caller made itself, outside the driver. The
+    /// driver takes it as the outcome of the request's first attempt, instead of making one.
+    first_attempt_failure: Option<(OperationTarget, RedisError)>,
     sender: oneshot::Sender<RedisResult<Response>>,
     info: RequestInfo<C>,
 }
@@ -3979,6 +4206,7 @@ where
                             (Some(address.clone()), receiver),
                             Some(PendingRequest {
                                 retry: 0,
+                                first_attempt_failure: None,
                                 sender,
                                 info: RequestInfo {
                                     cmd: CmdArg::Cmd {
@@ -5002,7 +5230,7 @@ where
         }
         drop(rx_guard);
 
-        for request in pending_requests.drain(..) {
+        for mut request in pending_requests.drain(..) {
             // Drop the request if none is waiting for a response to free up resources for
             // requests callers care about (load shedding). It will be ambiguous whether the
             // request actually goes through regardless.
@@ -5010,7 +5238,13 @@ where
                 continue;
             }
 
-            let future = Self::try_request(request.info.clone(), self.inner.clone()).boxed();
+            let future: BoxFuture<'static, OperationResult> =
+                match request.first_attempt_failure.take() {
+                    // The caller made the first attempt itself and it failed: take over from
+                    // that failure, without sending the command again.
+                    Some(failure) => future::ready(Err(failure)).boxed(),
+                    None => Self::try_request(request.info.clone(), self.inner.clone()).boxed(),
+                };
             self.in_flight_requests.push(Request {
                 retry_params: retry_params.clone(),
                 request: Some(request),
@@ -5187,6 +5421,82 @@ fn initial_node_connection_types(
         .collect()
 }
 
+/// The sub-commands of a multi-slot command that go to one node.
+struct NodeSubCommands<C> {
+    address: String,
+    conn: ConnectionFuture<C>,
+    /// For each sub-command, the position of its slot among the slots of the command.
+    positions: Vec<usize>,
+    /// The sub-commands, one per slot, in the order of `positions`.
+    pipeline: crate::Pipeline,
+}
+
+/// Splits a multi-slot command into the sub-command of each slot, as
+/// `execute_on_multiple_nodes` does, and groups the sub-commands by the node that serves the
+/// slot, in one pipeline per node.
+///
+/// Returns `None`, and the command goes through the event loop, if a slot has no connection
+/// or under any of three conditions that the single-node fast path has too
+/// (`InnerCore::fast_path_connection`):
+/// - a recovery is in progress. The event loop holds a command until the recovery ends and
+///   sends it with the topology that the recovery leaves. A command sent from here would use
+///   the map of before: a node that no longer serves a slot and does not know it yet would
+///   answer with the value it has;
+/// - a writer holds the slot map's lock or waits for it (a slot refresh, a connection
+///   refresh, a `MOVED` slot update). `read()` would block the caller's worker thread until
+///   the writer is done; the event loop waits for the lock instead;
+/// - the lookup of a slot may pick one of several nodes
+///   (`ConnectionsContainer::route_uses_node_rotation`). With a read-from-replica strategy
+///   the round robin advances its index with one optimistic compare-exchange, which is exact
+///   only on the single event-loop task. The reads of a client that reads from its primaries
+///   are not such lookups.
+///
+/// The first two are advisory, as for the fast path: a command that read them just before a
+/// recovery began is sent during it.
+fn group_multi_slot_by_node<C>(
+    core: &InnerCore<C>,
+    cmd: &Cmd,
+    slots: &[(Route, Vec<usize>)],
+) -> Option<Vec<NodeSubCommands<C>>>
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+{
+    if slots.is_empty() {
+        return None;
+    }
+    if core.is_in_recovery() {
+        return None;
+    }
+    let mut nodes: Vec<NodeSubCommands<C>> = Vec::new();
+    let connections = core.conn_lock.try_read()?;
+    for (position, (route, indices)) in slots.iter().enumerate() {
+        if connections.route_uses_node_rotation(route) {
+            return None;
+        }
+        let (address, conn) = connections.connection_for_route(route)?;
+        let index = match nodes.iter().position(|node| node.address == address) {
+            Some(index) => index,
+            None => {
+                nodes.push(NodeSubCommands {
+                    address,
+                    conn,
+                    positions: Vec::new(),
+                    pipeline: crate::Pipeline::new(),
+                });
+                nodes.len() - 1
+            }
+        };
+        let node = &mut nodes[index];
+        node.positions.push(position);
+        node.pipeline
+            .add_command(cluster_routing::command_for_multi_slot_indices(
+                cmd,
+                indices.iter(),
+            ));
+    }
+    Some(nodes)
+}
+
 fn prepare_initial_connection_addresses(
     initial_nodes: Vec<(String, Option<SocketAddr>)>,
     resolver: Option<&dyn crate::types::AddressResolver>,
@@ -5266,6 +5576,7 @@ where
         let info = RequestInfo { cmd };
         let request = PendingRequest {
             retry: 0,
+            first_attempt_failure: None,
             sender,
             info,
         };
@@ -6658,6 +6969,7 @@ mod recovery_queue_tests {
         let (sender, receiver) = oneshot::channel();
         let request = PendingRequest {
             retry: 0,
+            first_attempt_failure: None,
             sender,
             info: RequestInfo {
                 cmd: CmdArg::OperationRequest(Operation::GetUsername),
@@ -9147,6 +9459,193 @@ pub(super) mod refresh_task_resolution_tests {
             .fast_path_connection(&routing)
             .expect("an uncontended lookup takes the fast path");
         assert_eq!(found_address, address);
+    }
+
+    /// An `MGET` of two keys and its two slots, as the routing of the command gives them:
+    /// each slot with the positions of its keys among the keys of the command.
+    fn mget_of_two_slots() -> (Cmd, Vec<(crate::cluster_routing::Route, Vec<usize>)>) {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let mut cmd = crate::cmd::cmd("MGET");
+        cmd.arg("a").arg("b");
+        let slots = vec![
+            (Route::new(100, SlotAddr::Master), vec![0]),
+            (Route::new(200, SlotAddr::Master), vec![1]),
+        ];
+        (cmd, slots)
+    }
+
+    /// The direct multi-slot `MGET` has the fast path's condition on recovery: while the
+    /// event loop is in recovery the command must reach it (and its recovery queue) even
+    /// though every slot has its connection in the map.
+    #[tokio::test]
+    async fn direct_multi_slot_mget_stands_down_during_recovery() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+        let (cmd, slots) = mget_of_two_slots();
+
+        core.in_recovery.store(true, Ordering::SeqCst);
+        assert!(group_multi_slot_by_node(&core, &cmd, &slots).is_none());
+
+        core.in_recovery.store(false, Ordering::SeqCst);
+        let nodes = group_multi_slot_by_node(&core, &cmd, &slots)
+            .expect("out of a recovery the command is sent from the caller's task");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].address, address);
+        assert_eq!(nodes[0].positions, vec![0, 1]);
+    }
+
+    /// The direct multi-slot `MGET` reads the recovery a second time, after it awaited a
+    /// connection that nobody had polled yet (`multi_slot_mget_from_caller_task`). If a
+    /// recovery began meanwhile, nothing is sent from the caller's task and the command is
+    /// not marked as sent: the event loop takes it, and holds it until the recovery ends.
+    /// Here the recovery begins when the connection of the node is first awaited, which is
+    /// after the first read (`group_multi_slot_by_node`) and before the second one.
+    #[tokio::test]
+    async fn direct_multi_slot_mget_stands_down_if_recovery_begins_while_it_awaits_a_connection() {
+        use crate::cluster_routing::MultiSlotArgPattern;
+
+        let address = "resolved-node:6381";
+        let (cmd, slots) = mget_of_two_slots();
+        let routing = MultipleNodeRoutingInfo::MultiSlot((slots, MultiSlotArgPattern::KeysOnly));
+        let policy = Some(ResponsePolicy::CombineArrays);
+        // A client whose callers await each reply and that is not closed: the test keeps the
+        // other end of its queue to the event loop.
+        let client_of = |core: &Arc<InnerCore<RecordingConnection>>| {
+            core.set_cluster_param(|params| params.caller_awaits_each_reply = true);
+            let (sender, queue) = mpsc::channel(1);
+            let connection = ClusterConnection {
+                sender,
+                inner_core: core.clone(),
+            };
+            (connection, queue)
+        };
+
+        // Out of a recovery the command is sent from the caller's task, also through a
+        // connection that nobody polled yet, and it is marked as sent.
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+        let (connection, _queue) = client_of(&core);
+        let sent = connection
+            .multi_slot_mget_from_caller_task(&cmd, &routing, policy)
+            .await;
+        assert!(sent.is_some());
+        assert_eq!(
+            cmd.watchdog_phase.load(Ordering::Acquire),
+            crate::cmd::PHASE_SENT
+        );
+
+        // The same, with a connection that starts a recovery when it is first awaited.
+        let core = core_with_single_node_slot_map(address);
+        let recovering = core.clone();
+        let details = ConnectionDetails {
+            conn: async move {
+                recovering.close_fast_path();
+                RecordingConnection { port: 6381 }
+            }
+            .boxed()
+            .shared(),
+            ip: None,
+            az: None,
+        };
+        let node = ClusterNode::new(details.clone(), Some(details));
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(address, node);
+        let (connection, _queue) = client_of(&core);
+        let (cmd, _) = mget_of_two_slots();
+        assert!(!core.is_in_recovery());
+        let sent = connection
+            .multi_slot_mget_from_caller_task(&cmd, &routing, policy)
+            .await;
+        assert!(core.is_in_recovery());
+        assert!(
+            sent.is_none(),
+            "nothing is sent from the caller's task: {sent:?}"
+        );
+        assert_eq!(
+            cmd.watchdog_phase.load(Ordering::Acquire),
+            crate::cmd::PHASE_QUEUED
+        );
+    }
+
+    /// While a writer holds the slot map's write lock, the direct multi-slot `MGET` declines
+    /// at once instead of blocking the caller's thread; the command goes to the event loop.
+    #[tokio::test]
+    async fn direct_multi_slot_mget_declines_while_the_slot_map_is_write_locked() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+
+        let write_guard = core.conn_lock.write();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let grouping_core = core.clone();
+        let grouping_thread = std::thread::spawn(move || {
+            let (cmd, slots) = mget_of_two_slots();
+            let grouped =
+                group_multi_slot_by_node(&grouping_core, &cmd, &slots).map(|nodes| nodes.len());
+            result_tx.send(grouped).unwrap();
+        });
+        let locked_result = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(write_guard);
+        grouping_thread.join().unwrap();
+        assert_eq!(
+            locked_result,
+            Ok(None),
+            "the grouping must not wait for the write lock"
+        );
+
+        let (cmd, slots) = mget_of_two_slots();
+        let nodes = group_multi_slot_by_node(&core, &cmd, &slots)
+            .expect("an uncontended grouping is sent from the caller's task");
+        assert_eq!(nodes.len(), 1);
+    }
+
+    /// The direct multi-slot `MGET` has the fast path's condition on the replica rotation:
+    /// slots whose lookup may pick a replica are left to the event loop, which keeps the
+    /// rotation exact. With the same slot map, slots looked up on their primary are sent from
+    /// the caller's task.
+    #[tokio::test]
+    async fn direct_multi_slot_mget_leaves_replica_rotation_to_the_event_loop() {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let primary = "resolved-node:6381";
+        let replica = "resolved-node:6382";
+        let core = core_with_non_idempotent_resolver();
+        core.conn_lock.write().container = ConnectionsContainer::new(
+            SlotMap::new(
+                vec![Slot::new(
+                    0,
+                    16383,
+                    primary.to_owned(),
+                    vec![replica.to_owned()],
+                )],
+                HashMap::new(),
+                ReadFromReplicaStrategy::RoundRobin,
+            ),
+            ConnectionsMap(DashMap::new()),
+            ReadFromReplicaStrategy::RoundRobin,
+            0,
+        );
+        complete_refresh(&core, primary, 6381);
+        complete_refresh(&core, replica, 6382);
+        let (cmd, _) = mget_of_two_slots();
+        let slots = |slot_addr: SlotAddr| -> Vec<(Route, Vec<usize>)> {
+            vec![
+                (Route::new(100, slot_addr), vec![0]),
+                (Route::new(200, slot_addr), vec![1]),
+            ]
+        };
+
+        // Looked up on the primary: no rotation, sent from the caller's task.
+        let nodes = group_multi_slot_by_node(&core, &cmd, &slots(SlotAddr::Master))
+            .expect("slots looked up on their primary are sent from the caller's task");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].address, primary);
+        // Reads rotate over the replicas: the event loop keeps the rotation exact.
+        assert!(group_multi_slot_by_node(&core, &cmd, &slots(SlotAddr::ReplicaOptional)).is_none());
+        assert!(group_multi_slot_by_node(&core, &cmd, &slots(SlotAddr::ReplicaRequired)).is_none());
     }
 
     #[tokio::test]

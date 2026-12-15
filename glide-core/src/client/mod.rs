@@ -3396,6 +3396,7 @@ async fn create_cluster_client(
         builder.refresh_topology_from_initial_nodes(request.refresh_topology_from_initial_nodes);
 
     builder = builder.tcp_nodelay(request.tcp_nodelay);
+    builder = builder.caller_awaits_each_reply(request.caller_awaits_each_reply);
 
     builder = builder.search_coordinator(request.search_coordinator);
 

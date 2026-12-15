@@ -6570,6 +6570,446 @@ mod cluster_async {
         );
     }
 
+    /// Whether what the mock received is the command `name`.
+    fn is_command(received_cmd: &[u8], name: &str) -> bool {
+        from_utf8(received_cmd).is_ok_and(|text| text.contains(name))
+    }
+
+    /// The keys of a sub-command of a split multi-slot command, as the mock received it.
+    fn sub_command_keys(received_cmd: &[u8]) -> Vec<String> {
+        let Ok(Value::Array(arguments)) = parse_redis_value(received_cmd) else {
+            panic!("not a command: {:?}", from_utf8(received_cmd));
+        };
+        arguments
+            .into_iter()
+            .skip(1)
+            .map(|argument| match argument {
+                Value::BulkString(key) => String::from_utf8_lossy(&key).into_owned(),
+                other => panic!("unexpected argument: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The reply of a node to a sub-command of a split `MGET`: `<key>-<port>` for each key,
+    /// and nil for the key `missing`.
+    fn mget_reply(received_cmd: &[u8], port: u16) -> Value {
+        Value::Array(
+            sub_command_keys(received_cmd)
+                .into_iter()
+                .map(|key| {
+                    if key == "missing" {
+                        Value::Nil
+                    } else {
+                        Value::BulkString(format!("{key}-{port}").into_bytes().into())
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// What the nodes received of a split multi-slot command: the port, the keys of the
+    /// sub-command and its position in the pipeline it came in, `None` if it came alone.
+    type ReceivedSubCommands = Arc<std::sync::Mutex<Vec<(u16, String, Option<usize>)>>>;
+
+    fn record_sub_command(received: &ReceivedSubCommands, received_cmd: &[u8], port: u16) {
+        received.lock().unwrap().push((
+            port,
+            sub_command_keys(received_cmd).join(" "),
+            position_in_pipeline(),
+        ));
+    }
+
+    /// Where the sub-command with `keys` arrived, in order: the port and whether it came in a
+    /// pipeline.
+    fn arrivals(received: &ReceivedSubCommands, keys: &str) -> Vec<(u16, bool)> {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, received_keys, _)| received_keys == keys)
+            .map(|(port, _, position)| (*port, position.is_some()))
+            .collect()
+    }
+
+    // In the tests below the mock has two primaries: `bar`, `baz` and `missing` are in slots
+    // of port 6379, and `foo` is in a slot of port 6380. The client is one whose calls are
+    // awaited by their caller, except in the test that says otherwise.
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_goes_as_one_pipeline_per_node() {
+        let name = "test_async_cluster_multi_slot_mget_goes_as_one_pipeline_per_node";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(0)
+                .caller_awaits_each_reply(true),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo")
+            .arg("bar")
+            .arg("missing")
+            .arg("baz")
+            .arg("foo");
+        let result = runtime
+            .block_on(mget.query_async::<_, Vec<Option<String>>>(&mut connection))
+            .unwrap();
+        assert_eq!(
+            result,
+            vec![
+                Some("foo-6380".to_string()),
+                Some("bar-6379".to_string()),
+                None,
+                Some("baz-6379".to_string()),
+                Some("foo-6380".to_string()),
+            ]
+        );
+
+        let mut received = received.lock().unwrap().clone();
+        received.sort();
+        let sub_commands: Vec<(u16, &str)> = received
+            .iter()
+            .map(|(port, keys, _)| (*port, keys.as_str()))
+            .collect();
+        assert_eq!(
+            sub_commands,
+            vec![
+                (6379, "bar"),
+                (6379, "baz"),
+                (6379, "missing"),
+                (6380, "foo foo"),
+            ]
+        );
+        // The three sub-commands of port 6379 came in one pipeline, and the one of port 6380
+        // in another.
+        let mut positions: Vec<(u16, Option<usize>)> = received
+            .iter()
+            .map(|(port, _, position)| (*port, *position))
+            .collect();
+        positions.sort();
+        assert_eq!(
+            positions,
+            vec![
+                (6379, Some(0)),
+                (6379, Some(1)),
+                (6379, Some(2)),
+                (6380, Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_moved_slot_is_redirected_by_the_driver() {
+        let name = "test_async_cluster_multi_slot_mget_moved_slot_is_redirected_by_the_driver";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .caller_awaits_each_reply(true),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    if port == 6379 && sub_command_keys(received_cmd) == ["baz"] {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 4813 {name}:6380\r\n").as_bytes(),
+                        ));
+                    }
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar").arg("baz");
+        let result = runtime
+            .block_on(mget.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap();
+        assert_eq!(result, vec!["foo-6380", "bar-6379", "baz-6380"]);
+
+        // `baz` went to its node once, in the pipeline, and then alone to the node it moved
+        // to. The sub-commands that got a value were not sent again.
+        assert_eq!(
+            arrivals(&received, "baz"),
+            vec![(6379, true), (6380, false)]
+        );
+        assert_eq!(arrivals(&received, "bar"), vec![(6379, true)]);
+        assert_eq!(arrivals(&received, "foo"), vec![(6380, true)]);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_reports_a_dropped_connection() {
+        let name = "test_async_cluster_multi_slot_mget_reports_a_dropped_connection";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .caller_awaits_each_reply(true),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    if port == 6379 {
+                        return Err(Err(RedisError::from((
+                            ErrorKind::FatalReceiveError,
+                            "mock-fatal-receive-error",
+                        ))));
+                    }
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar").arg("baz");
+        let err = runtime
+            .block_on(mget.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap_err();
+        // As for a sub-command the driver sends itself: the error is reported while retries
+        // remain, because the node may have received the command.
+        assert_eq!(err.kind(), ErrorKind::FatalReceiveError, "{err}");
+
+        // The pipeline of port 6379 failed at its first sub-command, and neither that one nor
+        // the other was sent again.
+        let received = received.lock().unwrap();
+        let to_the_failed_node: Vec<_> = received
+            .iter()
+            .filter(|(port, _, _)| *port == 6379)
+            .collect();
+        assert_eq!(to_the_failed_node.len(), 1, "{received:?}");
+        assert_eq!(to_the_failed_node[0].2, Some(0), "{received:?}");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_retries_what_was_not_sent() {
+        let name = "test_async_cluster_multi_slot_mget_retries_what_was_not_sent";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .caller_awaits_each_reply(true),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    // The pipeline of port 6379 is not sent; what the driver sends is answered.
+                    if port == 6379 && position_in_pipeline().is_some() {
+                        return Err(Err(RedisError::from((
+                            ErrorKind::FatalSendError,
+                            "mock-fatal-send-error",
+                        ))));
+                    }
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar").arg("baz");
+        let result = runtime
+            .block_on(mget.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap();
+        assert_eq!(result, vec!["foo-6380", "bar-6379", "baz-6379"]);
+
+        // The driver sent each sub-command of the failed pipeline once, alone.
+        let alone = |keys: &str| {
+            arrivals(&received, keys)
+                .into_iter()
+                .filter(|(_, in_pipeline)| !in_pipeline)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(alone("bar"), vec![(6379, false)]);
+        assert_eq!(alone("baz"), vec![(6379, false)]);
+        assert_eq!(arrivals(&received, "foo"), vec![(6380, true)]);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_goes_through_the_driver_by_default() {
+        let name = "test_async_cluster_multi_slot_mget_goes_through_the_driver_by_default";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            // The builder does not say that the calls of this client are awaited.
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar").arg("baz");
+        let result = runtime
+            .block_on(mget.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap();
+        assert_eq!(result, vec!["foo-6380", "bar-6379", "baz-6379"]);
+
+        // The driver sent one request per slot, each alone, as it always did.
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 3, "{received:?}");
+        assert!(
+            received.iter().all(|(_, _, position)| position.is_none()),
+            "{received:?}"
+        );
+    }
+
+    /// With a read-from-replica strategy the lookup of a slot may pick one of several nodes,
+    /// and the round robin over them is exact only on the event loop: the multi-slot `MGET` of
+    /// a client whose calls are awaited goes through the driver then, as a single-node read
+    /// does (upstream's `fast_path_connection_leaves_replica_rotation_to_the_event_loop`).
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_mget_goes_through_the_driver_with_reads_from_replicas() {
+        let name =
+            "test_async_cluster_multi_slot_mget_goes_through_the_driver_with_reads_from_replicas";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            // The calls of this client are awaited, and it reads from replicas.
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(0)
+                .caller_awaits_each_reply(true)
+                .read_from_replicas(),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "MGET") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    Err(Ok(mget_reply(received_cmd, port)))
+                }
+            },
+        );
+
+        let mut mget = cmd("MGET");
+        mget.arg("foo").arg("bar").arg("baz");
+        let result = runtime
+            .block_on(mget.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap();
+        assert_eq!(result, vec!["foo-6380", "bar-6379", "baz-6379"]);
+
+        // The driver sent one request per slot, each alone: none came in a pipeline.
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 3, "{received:?}");
+        assert!(
+            received.iter().all(|(_, _, position)| position.is_none()),
+            "{received:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_other_multi_slot_commands_are_not_sent_as_pipelines() {
+        let name = "test_async_cluster_other_multi_slot_commands_are_not_sent_as_pipelines";
+        let received = ReceivedSubCommands::default();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(0)
+                .caller_awaits_each_reply(true),
+            name,
+            {
+                let received = received.clone();
+                move |received_cmd: &[u8], port| {
+                    respond_startup_two_nodes(name, received_cmd)?;
+                    if !is_command(received_cmd, "DEL") {
+                        return Err(Ok(Value::Okay));
+                    }
+                    record_sub_command(&received, received_cmd, port);
+                    Err(Ok(Value::Int(1)))
+                }
+            },
+        );
+
+        let mut del = cmd("DEL");
+        del.arg("foo").arg("bar").arg("baz");
+        let result = runtime
+            .block_on(del.query_async::<_, i64>(&mut connection))
+            .unwrap();
+        assert_eq!(result, 3);
+
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 3, "{received:?}");
+        assert!(
+            received.iter().all(|(_, _, position)| position.is_none()),
+            "{received:?}"
+        );
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_with_username_and_password() {

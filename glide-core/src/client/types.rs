@@ -59,6 +59,10 @@ pub struct ConnectionRequest {
     /// What the request asked of RDMA. `Absent` means the feature is off.
     pub rdma: RdmaSetting,
     pub tcp_nodelay: bool,
+    /// Whether the callers of the client do not rely on the order of a request with respect
+    /// to a request whose reply they have not received. A language binding sets it; see
+    /// the protobuf field of the same name.
+    pub caller_awaits_each_reply: bool,
     pub pubsub_reconciliation_interval_ms: Option<u32>,
     pub read_only: bool,
     pub client_side_cache: Option<ClientSideCache>,
@@ -621,6 +625,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
         let rdma = convert_rdma(value.rdma_config.as_ref());
 
         let tcp_nodelay = value.tcp_nodelay.unwrap_or(true);
+        let caller_awaits_each_reply = value.caller_awaits_each_reply.unwrap_or(false);
         let pubsub_reconciliation_interval_ms =
             value.pubsub_reconciliation_interval_ms.filter(|&v| v != 0);
         let read_only = value.read_only.unwrap_or(false);
@@ -666,6 +671,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             compression_config,
             rdma,
             tcp_nodelay,
+            caller_awaits_each_reply,
             pubsub_reconciliation_interval_ms,
             read_only,
             search_coordinator: value.search_coordinator,
@@ -761,6 +767,22 @@ mod tests {
             let request: ConnectionRequest = proto_request.into();
             assert_eq!(request.lib_name.as_deref(), Some(name));
             assert_eq!(request.lib_ver, None);
+        }
+
+        #[test]
+        fn caller_awaits_each_reply_is_off_unless_the_binding_sets_it() {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            proto_request.addresses.push(protobuf::NodeAddress {
+                host: "localhost".into(),
+                port: 6379,
+                ..Default::default()
+            });
+            let request: ConnectionRequest = proto_request.clone().into();
+            assert!(!request.caller_awaits_each_reply);
+
+            proto_request.caller_awaits_each_reply = Some(true);
+            let request: ConnectionRequest = proto_request.into();
+            assert!(request.caller_awaits_each_reply);
         }
 
         #[test]
