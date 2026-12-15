@@ -1780,28 +1780,21 @@ impl Client {
             }
         }
 
-        // Standalone: the slot is owned by this future and released when it ends.
-        // Nothing in the standalone connection holds the `Cmd` past the reply (the
-        // multiplexer is sent packed bytes), so no shared guard is allocated; that
-        // `Arc` was one allocation per command, made here and freed after the
-        // await, usually on another worker thread. Cluster attaches the shared
-        // tracker to the `Cmd` as before, because there sub-command clones outlive
-        // this future in the cluster event loop.
+        // The slot is owned by this future and released when it ends: with the
+        // reply, with an error, or when the caller's timeout cuts it. No shared
+        // guard is allocated for it. In cluster mode the event loop keeps its own
+        // copies of the command (and of the sub-commands of a multi-node command)
+        // after the caller has gone; that work no longer counts against the limit.
+        // It is bounded by the request's response timeout, which the sub-commands
+        // of a multi-slot command inherit.
         // A permit whose slot was already moved onto `cmd` (`attach_slot_to`, the
         // RDMA transfer path) arrives with `slot == None` and keeps it there.
-        let _standalone_slot = match slot {
-            Some(slot) if matches!(client, ClientWrapper::Standalone(_)) => {
+        let _slot = match slot {
+            Some(slot) => {
                 // Drop any tracker a reused `Cmd` still carries from an earlier
-                // send (upstream replaced it on every send), so it holds no
-                // stale slot.
+                // send, so it holds no stale slot.
                 cmd.clear_inflight_tracker();
                 Some(slot)
-            }
-            Some(slot) => {
-                cmd.set_inflight_tracker(redis::cluster_async::InflightRequestTracker::from_slot(
-                    slot,
-                ));
-                None
             }
             None => None,
         };

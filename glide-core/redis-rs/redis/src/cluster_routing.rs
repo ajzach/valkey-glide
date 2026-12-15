@@ -146,6 +146,8 @@ where
     for index in indices {
         new_cmd.arg(original_cmd.arg_idx(index + command_length));
     }
+    // A part of the request waits for its node no longer than the whole request.
+    new_cmd.set_response_timeout(original_cmd.response_timeout());
     new_cmd
 }
 
@@ -1509,6 +1511,12 @@ pub trait Routable {
     /// Returns a reference to the data for the argument at `idx`.
     fn arg_idx(&self, idx: usize) -> Option<&[u8]>;
 
+    /// The response timeout of the command, if it has one of its own. The sub-commands that
+    /// [`command_for_multi_slot_indices`] makes from it get the same.
+    fn response_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Returns index of argument that matches `candidate`, if it exists
     fn position(&self, candidate: &[u8]) -> Option<usize>;
 
@@ -1526,6 +1534,10 @@ pub trait Routable {
 impl Routable for Cmd {
     fn arg_idx(&self, idx: usize) -> Option<&[u8]> {
         self.arg_idx(idx)
+    }
+
+    fn response_timeout(&self) -> Option<std::time::Duration> {
+        Cmd::response_timeout(self)
     }
 
     fn position(&self, candidate: &[u8]) -> Option<usize> {
